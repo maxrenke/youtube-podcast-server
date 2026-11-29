@@ -43,7 +43,10 @@ re-polled on a schedule so new uploads get pulled automatically.
   [firefox-extension/README.md](firefox-extension/README.md).
 - **Survives restarts** - queued and running downloads are saved and re-queued;
   a failed single download is retried once.
-- **Optional retention** - `KEEP_DAYS` / `KEEP_COUNT`.
+- **Cleans up after you** - episodes archived in Pocket Casts for 14 days are
+  deleted (see [Removing episodes](#removing-episodes)); optional age/count
+  limits `KEEP_DAYS` / `KEEP_COUNT`.
+- **Keeps yt-dlp current** - it updates itself at start and once a day.
 - **No external dependencies inside Python** - stdlib only; yt-dlp and
   ffmpeg are system binaries.
 
@@ -82,6 +85,9 @@ All via env vars. Defaults shown.
 | `AUDIO_FORMAT`            | `m4a`                            | `m4a`: YouTube's own 128 kbps AAC stream kept as it is - no re-encoding, so adding is fast and nothing is lost (about 1 MB per minute). `m4a-small`: its 48 kbps stream, about a third of that. `mp3`: re-encode at `AUDIO_QUALITY`. |
 | `AUDIO_QUALITY`           | `5`                              | Only with `AUDIO_FORMAT=mp3`: LAME VBR quality, 0 (largest) to 9. 5 is about 0.55 MB per minute. |
 | `SUB_MAX_ITEMS`           | `10`                             | Entries from the top of a channel looked at per poll. 0 = all. Playlists default to all. |
+| `ARCHIVE_DELETE_DAYS`     | `14`                             | Delete episodes archived in Pocket Casts this many days (needs `python pocketcasts.py login`). |
+| `ARCHIVE_CHECK_HOURS`     | `6`                              | How often Pocket Casts is asked what is archived.                                    |
+| `YTDLP_UPDATE_HOURS`      | `24`                             | How often yt-dlp updates itself while the server runs. 0 = only at start.            |
 | `KEEP_DAYS`               | `0`                              | Delete episodes added more than this many days ago. 0 = off.                         |
 | `KEEP_COUNT`              | `0`                              | Keep only this many newest episodes. 0 = off.                                        |
 | `RETRY_DELAY_SECONDS`     | `60`                             | Wait before the one retry of a failed single download.                               |
@@ -136,6 +142,7 @@ HTML page with forms for submitting URLs and managing subscriptions.
   "queue_length": 0,
   "tasks_total": 12,
   "uptime_seconds": 3421,
+  "yt_dlp": {"version": "2026.11.23", "checked": "2026-11-29T23:32:34Z", "result": "yt-dlp is up to date (stable@2026.11.23 from yt-dlp/yt-dlp)"},
   "downloads": 7,
   "public_base_url": "https://example.com"
 }
@@ -146,7 +153,8 @@ HTML page with forms for submitting URLs and managing subscriptions.
 `application/rss+xml`. One `<item>` per mp3 in the top level of
 `DOWNLOAD_DIR`, newest first (see `<pubDate>` under Episode metadata). The list is derived from the
 filesystem on every request, so removing an mp3 makes it disappear from the
-feed (see [Removing episodes](#removing-episodes)).
+feed (see [Removing episodes](#removing-episodes)). Feeds carry an `ETag`; a
+request with a matching `If-None-Match` gets `304 Not Modified` and no body.
 
 ### `GET /feed` - the same feed at a second address
 
@@ -364,8 +372,27 @@ it, and already-downloaded episodes keep the file they have.
 
 ## Removing episodes
 
-Use the Delete button in the UI, `DELETE /episodes/<video_id>`, or set
-`KEEP_DAYS` / `KEEP_COUNT` for automatic clean-up. By hand, remove (or move
+**Automatically, once you are done with them.** The server asks Pocket Casts
+which of this feed's episodes you have archived (played episodes are archived
+by Pocket Casts' Auto archive setting) and deletes an episode 14 days
+(`ARCHIVE_DELETE_DAYS`) after it first sees it archived. Starred episodes are
+kept; unarchiving one restarts its 14 days. It uses the unofficial API of
+Pocket Casts' web player and needs your Pocket Casts sign-in, typed on the
+server so it never passes through a web page:
+
+```bash
+docker exec -it youtube-podcast-server python pocketcasts.py login    # email + password, then a first check
+docker exec youtube-podcast-server python pocketcasts.py check        # what is archived, and when each goes
+docker exec youtube-podcast-server python pocketcasts.py logout       # stop; nothing is deleted for being archived
+```
+
+The sign-in is kept in `STATE_DIR/pocketcasts.json`, readable only by the
+server's user. Checks run at start and every `ARCHIVE_CHECK_HOURS`; if one
+fails (wrong password, Pocket Casts changed its API) nothing is deleted and
+ntfy is told once.
+
+**By hand or by age:** the Delete button in the UI, `DELETE /episodes/<video_id>`,
+or `KEEP_DAYS` / `KEEP_COUNT`. By hand, remove (or move
 out of the top level of `DOWNLOAD_DIR`) the three files for an episode:
 
 ```bash
@@ -411,6 +438,8 @@ duplicate downloads.
 | `DOWNLOAD_DIR/*.info.json`    | yt-dlp metadata sidecar; powers RSS titles, show notes, durations.|
 | `STATE_DIR/subscriptions.json`| All registered subscriptions and their schedules.                 |
 | `STATE_DIR/archive.txt`       | yt-dlp dedup log (`youtube VIDEO_ID` per line).                   |
+| `STATE_DIR/pocketcasts.json`  | Pocket Casts sign-in for the archive clean-up (mode 600).          |
+| `STATE_DIR/archived.json`     | When each archived episode was first seen archived.               |
 
 In the provided `docker-compose.yml` both directories are bind-mounted to
 `/DATA/AppData/youtube-podcast-server/` on the host.

@@ -32,6 +32,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import auth
 import notify
+import pocketcasts
 import rss_downloader as server
 import tasks
 
@@ -973,3 +974,85 @@ def test_pending_tasks_survive_a_restart(monkeypatch):
     tasks._set(tasks.TASKS[task_id], status="done")
     with open(tasks.TASKS_FILE, encoding="utf-8") as f:
         assert json.load(f) == []
+
+
+# --- Pocket Casts archive cleanup ----------------------------------------------
+
+def _fake_pocketcasts(monkeypatch, archived, starred=(), feed_url="https://pod.example", password="pw"):
+    """Stand in for the Pocket Casts API: one followed feed of this server plus another podcast."""
+    def call(url, body=None, token=""):
+        if url.endswith("/user/login"):
+            if body["password"] != password:
+                raise urllib.error.HTTPError(url, 401, "no", {}, None)
+            return {"token": "tok"}
+        assert token == "tok"
+        if url.endswith("/user/podcast/list"):
+            return {"podcasts": [{"uuid": "pod1", "title": "YouTube Podcast", "url": feed_url},
+                                 {"uuid": "other", "title": "Someone Else", "url": "https://else.example"}]}
+        if url.endswith("/podcast/full/pod1"):
+            return {"podcast": {"episodes": [
+                {"uuid": f"pc-{vid}", "url": f"https://pod.example/audio/{urllib.parse.quote(stem)}.m4a"}
+                for vid, stem in STEMS.items()]}}
+        if url.endswith("/user/podcast/episodes/bookmarks"):
+            assert body == {"uuid": "pod1"}
+            return {"episodes": [{"uuid": f"pc-{vid}", "isDeleted": vid in archived, "starred": vid in starred}
+                                 for vid in STEMS] + [{"uuid": "pc-gone", "isDeleted": True}]}
+        raise AssertionError(url)
+    monkeypatch.setattr(pocketcasts, "_call", call)
+
+
+STEMS: dict = {}
+
+
+def test_archived_episodes_go_after_14_days_starred_and_unarchived_stay(monkeypatch):
+    STEMS.clear()
+    for vid in ("vid00000001", "vid00000002", "vid00000003", "vid00000004"):
+        STEMS[vid] = _add_episode(vid, "Ep " + vid + "...", "Channel A", 1000, ext=".m4a")
+    assert pocketcasts.check() == {"signed_in": False}  # nothing happens before login
+    pocketcasts._save(pocketcasts.ACCOUNT_FILE, {"email": "me@example.com", "password": "pw"})
+    assert oct(os.stat(pocketcasts.ACCOUNT_FILE).st_mode & 0o777) in ("0o600", "0o666")  # 666: Windows
+    try:
+        _fake_pocketcasts(monkeypatch, archived={"vid00000001", "vid00000002", "vid00000003"},
+                          starred={"vid00000003"})
+        day = 86400
+        t0 = 1_800_000_000
+        r = pocketcasts.check(now=t0)
+        assert (r["archived"], r["removed"], r["unmatched"]) == (2, [], 1)  # 3 is starred; pc-gone unknown
+        assert r["podcasts"] == ["YouTube Podcast"]
+
+        # vid2 is unarchived on day 5: its clock is dropped
+        _fake_pocketcasts(monkeypatch, archived={"vid00000001"})
+        pocketcasts.check(now=t0 + 5 * day)
+        # archived again on day 10: counts from day 10
+        _fake_pocketcasts(monkeypatch, archived={"vid00000001", "vid00000002"})
+        assert pocketcasts.check(now=t0 + 10 * day)["removed"] == []
+        r = pocketcasts.check(now=t0 + 14 * day)
+        assert r["removed"] == [STEMS["vid00000001"]]
+        assert not any(os.path.exists(os.path.join(tasks.DOWNLOAD_DIR, STEMS["vid00000001"] + ext))
+                       for ext in (".m4a", ".jpg", ".info.json"))
+        assert os.path.exists(os.path.join(tasks.DOWNLOAD_DIR, STEMS["vid00000003"] + ".m4a"))
+        assert pocketcasts.check(now=t0 + 24 * day)["removed"] == [STEMS["vid00000002"]]
+        assert sorted(pocketcasts._stems_on_disk()) == sorted([STEMS["vid00000003"], STEMS["vid00000004"]])
+    finally:
+        for path in (pocketcasts.ACCOUNT_FILE, pocketcasts.SEEN_FILE):
+            if os.path.exists(path):
+                os.remove(path)
+
+
+def test_archive_check_deletes_nothing_when_pocket_casts_is_not_right(monkeypatch):
+    STEMS.clear()
+    STEMS["vid00000001"] = _add_episode("vid00000001", "Ep 1", "Channel A", 1000, ext=".m4a")
+    pocketcasts._save(pocketcasts.ACCOUNT_FILE, {"email": "me@example.com", "password": "old"})
+    try:
+        _fake_pocketcasts(monkeypatch, archived={"vid00000001"})
+        with pytest.raises(RuntimeError, match="refused the sign-in"):
+            pocketcasts.check(now=1_800_000_000)
+        _fake_pocketcasts(monkeypatch, archived={"vid00000001"}, password="old", feed_url="https://else.example/x")
+        monkeypatch.setattr(pocketcasts, "FEED_TITLE", "Renamed")
+        with pytest.raises(RuntimeError, match="none of the Pocket Casts account's podcasts"):
+            pocketcasts.check(now=1_800_000_000 + 30 * 86400)
+        assert os.path.exists(os.path.join(tasks.DOWNLOAD_DIR, STEMS["vid00000001"] + ".m4a"))
+    finally:
+        for path in (pocketcasts.ACCOUNT_FILE, pocketcasts.SEEN_FILE):
+            if os.path.exists(path):
+                os.remove(path)

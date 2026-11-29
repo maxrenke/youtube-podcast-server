@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import sys
+import threading
 import time
 import xml.sax.saxutils as sx
 from email.utils import formatdate
@@ -17,6 +18,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import auth
 import notify
+import pocketcasts
 import tasks
 from tasks import (
     DOWNLOAD_DIR,
@@ -1442,6 +1444,7 @@ def main():
         print("WARNING: no API_TOKEN and no admin account - the admin page and API are open to anyone who can reach this server", flush=True)
     elif auth.load_account() is None:
         print(f"No admin account yet: create it at {PUBLIC_BASE_URL}/setup", flush=True)
+    threading.Thread(target=pocketcasts.loop, daemon=True, name="ytps-pocketcasts").start()
     server = Server(("0.0.0.0", PORT), Handler)
     try:
         server.serve_forever()
