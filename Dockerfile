@@ -32,5 +32,5 @@ ENV PORT=8080 \
 
 EXPOSE 8080
 
-# YouTube changes break old yt-dlp builds, so pick up the latest release on every start.
-CMD ["sh", "-c", "yt-dlp -U || true; exec python rss_downloader.py"]
+# The server updates yt-dlp itself at start and then once a day (YTDLP_UPDATE_HOURS).
+CMD ["python", "rss_downloader.py"]

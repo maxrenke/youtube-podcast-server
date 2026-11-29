@@ -14,8 +14,9 @@ State on disk (``STATE_DIR``, keep it on a mounted volume):
 - ``tasks.json``         - tasks that are queued or running; re-queued on start.
 
 A daemon thread (``_scheduler``) wakes every ``SCHEDULER_TICK_SECONDS``,
-enqueues a poll for every subscription whose ``next_poll`` has passed, and
-applies the retention limits (``KEEP_DAYS`` / ``KEEP_COUNT``).
+enqueues a poll for every subscription whose ``next_poll`` has passed,
+applies the retention limits (``KEEP_DAYS`` / ``KEEP_COUNT``) and once a day
+updates yt-dlp (``YTDLP_UPDATE_HOURS``).
 """
 
 import json
@@ -55,6 +56,10 @@ SUB_MAX_ITEMS = int(os.environ.get("SUB_MAX_ITEMS", "10"))
 KEEP_DAYS = int(os.environ.get("KEEP_DAYS", "0"))
 KEEP_COUNT = int(os.environ.get("KEEP_COUNT", "0"))
 RETRY_DELAY_SECONDS = int(os.environ.get("RETRY_DELAY_SECONDS", "60"))
+# YouTube changes break old yt-dlp builds and the container can run for weeks,
+# so yt-dlp updates itself this often while the server runs (0 = never).
+YTDLP_UPDATE_HOURS = float(os.environ.get("YTDLP_UPDATE_HOURS", "24"))
+YTDLP_STATUS: dict = {"version": None, "checked": None, "result": None}
 # Sites a download or subscription may point at (the host or any subdomain). "*" = any site.
 ALLOWED_HOSTS = [
     h.strip().lower()
@@ -780,6 +785,9 @@ def _handle_subscription_task(task: dict) -> None:
         paths = _ytdlp_playlist(task, workdir)
         task["downloaded"] = [os.path.basename(p) for p in paths]
         result = {"ok": True, "new": len(paths), "at": _now_iso()}
+        # Every episode has been published out of it; what is left is the
+        # channel's own cover and info.json.
+        shutil.rmtree(workdir, ignore_errors=True)
     except Exception as e:
         result = {"ok": False, "error": str(e)[:2000], "at": _now_iso()}
         raise
@@ -845,11 +853,33 @@ def _worker(q: "Queue[dict]") -> None:
             q.task_done()
 
 
+def update_ytdlp() -> None:
+    """Run ``yt-dlp -U`` and keep its outcome in YTDLP_STATUS (shown on /health)."""
+    try:
+        run = subprocess.run(["yt-dlp", "-U"], check=False, capture_output=True, text=True, timeout=300)
+        lines = [ln.strip() for ln in (run.stdout + run.stderr).splitlines() if ln.strip()]
+        result = lines[-1] if lines else f"yt-dlp -U exited {run.returncode}"
+        failed = run.returncode != 0 or result.startswith("ERROR")
+        version = subprocess.run(["yt-dlp", "--version"], check=False, capture_output=True, text=True,
+                                 timeout=60).stdout.strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        result, failed, version = f"yt-dlp -U failed: {e}", True, ""
+    YTDLP_STATUS.update(version=version or YTDLP_STATUS["version"], checked=_now_iso(), result=result)
+    print(f"[yt-dlp -U] {result}", flush=True)
+    if failed:
+        notify.send("Podcast: yt-dlp update failed", result[:300], "default", "warning")
+
+
 def _scheduler() -> None:
-    """Wake on a fixed tick: enqueue polls for due subscriptions, apply retention."""
+    """Wake on a fixed tick: update yt-dlp when due, enqueue polls for due subscriptions, apply retention."""
+    next_update = 0.0
     while True:
         try:
             now = time.time()
+            if YTDLP_UPDATE_HOURS > 0 and now >= next_update:
+                next_update = now + YTDLP_UPDATE_HOURS * 3600
+                update_ytdlp()
+                now = time.time()
             due: list[dict] = []
             with SUBS_LOCK:
                 for sub in SUBSCRIPTIONS.values():

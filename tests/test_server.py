@@ -26,6 +26,7 @@ os.environ.update(
     SETUP_TOKEN="setup-secret",
     NTFY_URL="",
     SCHEDULER_TICK_SECONDS="3600",
+    YTDLP_UPDATE_HOURS="0",
 )
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -81,7 +82,7 @@ def clean_downloads():
 
 @pytest.fixture(scope="module")
 def base_url():
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+    httpd = server.Server(("127.0.0.1", 0), server.Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{httpd.server_address[1]}"
     httpd.shutdown()
@@ -317,6 +318,66 @@ def test_range_head_and_path_checks(base_url):
     assert _request(f"{base_url}/rss/nobody")[0] == 404
     assert _request(f"{base_url}/chapters/vid00000001.json")[0] == 404  # no chapters on this one
     assert _request(f"{base_url}/rss/nobody")[0] == 404
+
+
+def test_feed_answers_not_modified_when_the_app_has_it(base_url):
+    _add_episode("vid00000001", "A1", "Channel A", 1000)
+    status, headers, body = _request(f"{base_url}/feed")
+    etag = headers["ETag"]
+    assert status == 200 and body
+    assert _request(f"{base_url}/feed", headers={"If-None-Match": etag})[:3:2] == (304, b"")
+    # Cloudflare hands the tag back weak after compressing the feed
+    assert _request(f"{base_url}/feed", headers={"If-None-Match": "W/" + etag})[0] == 304
+    assert _request(f"{base_url}/rss/channel-a", headers={"If-None-Match": etag})[0] == 200  # another feed
+    _add_episode("vid00000002", "A2", "Channel A", 1001)
+    server._EPISODE_CACHE["key"] = None
+    assert _request(f"{base_url}/feed", headers={"If-None-Match": etag})[0] == 200  # changed
+
+
+def test_ytdlp_update_is_recorded_and_a_failure_is_reported(monkeypatch, ntfy):
+    def run(cmd, **kw):
+        out = "2026.11.23" if cmd[1] == "--version" else "Updated yt-dlp to stable@2026.11.23"
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+    monkeypatch.setattr(tasks.subprocess, "run", run)
+    tasks.update_ytdlp()
+    assert tasks.YTDLP_STATUS["version"] == "2026.11.23"
+    assert tasks.YTDLP_STATUS["result"] == "Updated yt-dlp to stable@2026.11.23"
+
+    def broken(cmd, **kw):
+        if cmd[1] == "--version":
+            return subprocess.CompletedProcess(cmd, 0, "2026.11.23", "")
+        return subprocess.CompletedProcess(cmd, 1, "", "ERROR: Unable to write to /opt/yt-dlp/yt-dlp")
+    monkeypatch.setattr(tasks.subprocess, "run", broken)
+    tasks.update_ytdlp()
+    assert _wait_for(ntfy, 1) == ["Podcast: yt-dlp update failed"]
+
+
+def test_a_successful_poll_leaves_no_staging_folder(monkeypatch):
+    sub = tasks.add_subscription("https://www.youtube.com/@SomeChannel")
+    workdir = os.path.join(tasks.INCOMING_DIR, "sub-" + sub["id"])
+    try:
+        def fake_playlist(task, wd):
+            os.makedirs(wd, exist_ok=True)
+            open(os.path.join(wd, "Some Channel - Videos [UC1].jpg"), "wb").close()
+            return []
+        monkeypatch.setattr(tasks, "_ytdlp_playlist", fake_playlist)
+        tasks._handle_subscription_task({"id": "t1", "subscription_id": sub["id"], "url": sub["url"]})
+        assert not os.path.exists(workdir)
+    finally:
+        tasks.remove_subscription(sub["id"])
+
+
+def test_a_client_hanging_up_is_one_log_line(capsys):
+    httpd = server.Server(("127.0.0.1", 0), server.Handler)
+    try:
+        try:
+            raise ConnectionResetError(104, "Connection reset by peer")
+        except ConnectionResetError:
+            httpd.handle_error(None, ("192.0.2.1", 1234))
+    finally:
+        httpd.server_close()
+    out = capsys.readouterr()
+    assert "hung up" in out.out and "Traceback" not in out.err + out.out
 
 
 def test_write_endpoints_need_the_token(base_url):

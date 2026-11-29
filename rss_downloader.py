@@ -1,4 +1,5 @@
 import calendar
+import hashlib
 import hmac
 import html
 import ipaddress
@@ -6,6 +7,7 @@ import json
 import os
 import re
 import secrets
+import sys
 import time
 import xml.sax.saxutils as sx
 from email.utils import formatdate
@@ -971,6 +973,28 @@ class Handler(BaseHTTPRequestHandler):
         if not self._head_only:
             self.wfile.write(body)
 
+    def _feed(self, xml):
+        """Send a feed, or 304 when the app already has this exact version.
+
+        Podcast apps check the feed every hour or so and it is over a megabyte;
+        the ETag lets them skip the download when nothing changed. Cloudflare
+        makes the tag weak (W/) when it compresses, so compare without that.
+        """
+        body = xml.encode("utf-8")
+        etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
+        seen = [t.strip().removeprefix("W/") for t in self.headers.get("If-None-Match", "").split(",")]
+        self.send_response(304 if etag in seen else 200)
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", "no-cache")
+        if etag in seen:
+            self.end_headers()
+            return
+        self.send_header("Content-Type", "application/rss+xml; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if not self._head_only:
+            self.wfile.write(body)
+
     def _serve_file(self, full, ctype):
         """Send a file with single-range support (podcast players seek with Range)."""
         if not os.path.isfile(full):
@@ -1068,6 +1092,7 @@ class Handler(BaseHTTPRequestHandler):
                 "queue_length": tasks.queue_length(),
                 "tasks_total": len(list_tasks()),
                 "uptime_seconds": int(time.time() - START_TIME),
+                "yt_dlp": tasks.YTDLP_STATUS,
                 "downloads": len(list_episodes()),
                 "public_base_url": PUBLIC_BASE_URL,
                 "auth_required": bool(API_TOKEN),
@@ -1076,13 +1101,13 @@ class Handler(BaseHTTPRequestHandler):
             # Same feed under two addresses. Podcast apps key a podcast on its URL and
             # some only read the cover when they first import it, so a second
             # address is the way to get a clean re-import.
-            self._text(200, generate_rss(path=path), "application/rss+xml; charset=utf-8")
+            self._feed(generate_rss(path=path))
         elif path.startswith("/rss/"):
             xml = generate_rss(unquote(path[len("/rss/"):]))
             if xml is None:
                 self._text(404, "no such feed")
             else:
-                self._text(200, xml, "application/rss+xml; charset=utf-8")
+                self._feed(xml)
         elif path == "/feeds":
             self._json(200, list_feeds())
         elif path.startswith("/chapters/") and path.endswith(".json"):
@@ -1401,6 +1426,15 @@ class Handler(BaseHTTPRequestHandler):
             self._text(404, "not found")
 
 
+class Server(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        # A podcast app that stops a download half-way is normal; keep tracebacks for real errors.
+        if isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError)):
+            print(f"client {client_address[0]} hung up mid-response", flush=True)
+            return
+        super().handle_error(request, client_address)
+
+
 def main():
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
     print(f"Serving on 0.0.0.0:{PORT} (public base: {PUBLIC_BASE_URL}, downloads: {DOWNLOAD_DIR})", flush=True)
@@ -1408,7 +1442,7 @@ def main():
         print("WARNING: no API_TOKEN and no admin account - the admin page and API are open to anyone who can reach this server", flush=True)
     elif auth.load_account() is None:
         print(f"No admin account yet: create it at {PUBLIC_BASE_URL}/setup", flush=True)
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    server = Server(("0.0.0.0", PORT), Handler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
