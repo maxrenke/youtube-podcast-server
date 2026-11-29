@@ -163,7 +163,7 @@ def check(now: float | None = None, days: float | None = None) -> dict:
     return {
         "signed_in": True,
         "podcasts": [p.get("title") for p in podcasts],
-        "archived": len(archived),
+        "archived": len(archived & on_disk),
         "unmatched": unmatched,
         "removed": removed,
         "waiting": {stem: since + days * 86400 for stem, since in seen.items()},
