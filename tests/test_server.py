@@ -1033,6 +1033,10 @@ def test_archived_episodes_go_after_14_days_starred_and_unarchived_stay(monkeypa
         assert os.path.exists(os.path.join(tasks.DOWNLOAD_DIR, STEMS["vid00000003"] + ".m4a"))
         assert pocketcasts.check(now=t0 + 24 * day)["removed"] == [STEMS["vid00000002"]]
         assert sorted(pocketcasts._stems_on_disk()) == sorted([STEMS["vid00000003"], STEMS["vid00000004"]])
+
+        # clean: everything archived goes at once
+        _fake_pocketcasts(monkeypatch, archived={"vid00000004"})
+        assert pocketcasts.check(now=t0 + 25 * day, days=0)["removed"] == [STEMS["vid00000004"]]
     finally:
         for path in (pocketcasts.ACCOUNT_FILE, pocketcasts.SEEN_FILE):
             if os.path.exists(path):
@@ -1052,6 +1056,32 @@ def test_archive_check_deletes_nothing_when_pocket_casts_is_not_right(monkeypatc
         with pytest.raises(RuntimeError, match="none of the Pocket Casts account's podcasts"):
             pocketcasts.check(now=1_800_000_000 + 30 * 86400)
         assert os.path.exists(os.path.join(tasks.DOWNLOAD_DIR, STEMS["vid00000001"] + ".m4a"))
+    finally:
+        for path in (pocketcasts.ACCOUNT_FILE, pocketcasts.SEEN_FILE):
+            if os.path.exists(path):
+                os.remove(path)
+
+
+def test_an_episode_active_in_a_second_follow_of_the_feed_is_kept(monkeypatch):
+    a = _add_episode("vid00000001", "Ep 1", "Channel A", 1000, ext=".m4a")
+    b = _add_episode("vid00000002", "Ep 2", "Channel A", 1000, ext=".m4a")
+    uuids = {"pc-a": a, "pc-b": b}
+    state = {"copy1": {"pc-a": True, "pc-b": True}, "copy2": {"pc-a": False}}  # isDeleted per copy
+
+    def call(url, body=None, token=""):
+        if url.endswith("/user/login"):
+            return {"token": "tok"}
+        if url.endswith("/user/podcast/list"):
+            return {"podcasts": [{"uuid": c, "title": "YouTube Podcast", "url": "https://pod.example"} for c in state]}
+        if "/podcast/full/" in url:
+            return {"podcast": {"episodes": [{"uuid": u, "url": f"https://pod.example/audio/{urllib.parse.quote(s)}.m4a"}
+                                             for u, s in uuids.items()]}}
+        return {"episodes": [{"uuid": u, "isDeleted": d} for u, d in state[body["uuid"]].items()]}
+    monkeypatch.setattr(pocketcasts, "_call", call)
+    pocketcasts._save(pocketcasts.ACCOUNT_FILE, {"email": "me@example.com", "password": "pw"})
+    try:
+        assert pocketcasts.check(now=1_800_000_000, days=0)["removed"] == [b]
+        assert os.path.exists(os.path.join(tasks.DOWNLOAD_DIR, a + ".m4a"))
     finally:
         for path in (pocketcasts.ACCOUNT_FILE, pocketcasts.SEEN_FILE):
             if os.path.exists(path):

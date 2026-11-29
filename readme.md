@@ -383,6 +383,7 @@ server so it never passes through a web page:
 ```bash
 docker exec -it youtube-podcast-server python pocketcasts.py login    # email + password, then a first check
 docker exec youtube-podcast-server python pocketcasts.py check        # what is archived, and when each goes
+docker exec youtube-podcast-server python pocketcasts.py clean        # delete everything archived now
 docker exec youtube-podcast-server python pocketcasts.py logout       # stop; nothing is deleted for being archived
 ```
 

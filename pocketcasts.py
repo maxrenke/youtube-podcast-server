@@ -13,14 +13,17 @@ server's shell, so the password is typed there and never on a web page:
 
     docker exec -it youtube-podcast-server python pocketcasts.py login
     docker exec youtube-podcast-server python pocketcasts.py check
+    docker exec youtube-podcast-server python pocketcasts.py clean    # delete all archived now
     docker exec youtube-podcast-server python pocketcasts.py logout
 
 ``login`` keeps the email and password in STATE_DIR/pocketcasts.json (only
 readable by the server's user); ``check`` runs one check and prints what it
-found and when each archived episode will go.
+found and when each archived episode will go; ``clean`` deletes every archived
+episode at once, without the wait.
 """
 
 import getpass
+import gzip
 import json
 import os
 import sys
@@ -53,7 +56,9 @@ def _call(url: str, body: dict | None = None, token: str = "") -> dict:
     data = None if body is None else json.dumps(body).encode()
     req = urllib.request.Request(url, data=data, headers=headers, method="GET" if body is None else "POST")
     with urllib.request.urlopen(req, timeout=30) as r:
-        return json.load(r)
+        raw = r.read()
+        # podcast-api sends gzip whether or not it was asked for
+        return json.loads(gzip.decompress(raw) if r.headers.get("Content-Encoding") == "gzip" else raw)
 
 
 def _load(path: str) -> dict:
@@ -115,8 +120,12 @@ def _stems_by_uuid(podcast_uuid: str, token: str) -> dict[str, str]:
     return stems
 
 
-def check(now: float | None = None) -> dict:
-    """Read the archive state, start the clock on newly archived episodes, delete the expired ones."""
+def check(now: float | None = None, days: float | None = None) -> dict:
+    """Read the archive state, start the clock on newly archived episodes, delete the expired ones.
+
+    ``days`` overrides ARCHIVE_DELETE_DAYS (0: delete everything archived now).
+    """
+    days = ARCHIVE_DELETE_DAYS if days is None else days
     account = _load(ACCOUNT_FILE)
     if not account:
         return {"signed_in": False}
@@ -125,27 +134,31 @@ def check(now: float | None = None) -> dict:
     podcasts = _our_podcasts(token)
     if not podcasts:
         raise RuntimeError(f"none of the Pocket Casts account's podcasts is a feed of {PUBLIC_BASE_URL}")
+    # The feed can be followed more than once (e.g. at /rss and at /feed). An
+    # episode archived in one copy but active or starred in another is kept.
     archived: set[str] = set()
+    kept: set[str] = set()
     unmatched = 0
     for podcast in podcasts:
         stems = _stems_by_uuid(podcast["uuid"], token)
-        # Despite its name this lists every episode with your state for it; isDeleted means archived.
+        # Despite its name this lists the episodes you have a state for; isDeleted means archived.
         for ep in _call(API + "/user/podcast/episodes/bookmarks", {"uuid": podcast["uuid"]}, token).get("episodes") or []:
-            if not ep.get("isDeleted") or ep.get("starred"):
-                continue
             stem = stems.get(ep.get("uuid"))
-            if stem:
+            if not stem:
+                unmatched += bool(ep.get("isDeleted"))
+            elif ep.get("isDeleted") and not ep.get("starred"):
                 archived.add(stem)
             else:
-                unmatched += 1
+                kept.add(stem)
+    archived -= kept
     on_disk = _stems_on_disk()
     seen = _load(SEEN_FILE)
     seen = {stem: seen.get(stem, now) for stem in archived & on_disk}
-    removed = sorted(s for s, since in seen.items() if now - since >= ARCHIVE_DELETE_DAYS * 86400)
+    removed = sorted(s for s, since in seen.items() if now - since >= days * 86400)
     for stem in removed:
         _remove(stem)
         del seen[stem]
-        print(f"[pocketcasts] removed {stem} (archived for {ARCHIVE_DELETE_DAYS:g}+ days)", flush=True)
+        print(f"[pocketcasts] removed {stem} (archived for {days:g}+ days)", flush=True)
     _save(SEEN_FILE, seen)
     return {
         "signed_in": True,
@@ -153,7 +166,7 @@ def check(now: float | None = None) -> dict:
         "archived": len(archived),
         "unmatched": unmatched,
         "removed": removed,
-        "waiting": {stem: since + ARCHIVE_DELETE_DAYS * 86400 for stem, since in seen.items()},
+        "waiting": {stem: since + days * 86400 for stem, since in seen.items()},
     }
 
 
@@ -203,6 +216,8 @@ def main(argv: list[str]) -> int:
         _report(check())
     elif cmd == "check":
         _report(check())
+    elif cmd == "clean":
+        _report(check(days=0))
     elif cmd == "logout":
         for path in (ACCOUNT_FILE, SEEN_FILE):
             if os.path.exists(path):
