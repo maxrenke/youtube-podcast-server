@@ -349,8 +349,15 @@ def test_ytdlp_update_is_recorded_and_a_failure_is_reported(monkeypatch, ntfy):
             return subprocess.CompletedProcess(cmd, 0, "2026.11.23", "")
         return subprocess.CompletedProcess(cmd, 1, "", "ERROR: Unable to write to /opt/yt-dlp/yt-dlp")
     monkeypatch.setattr(tasks.subprocess, "run", broken)
+    # a passing failure (GitHub's rate limit) is retried quietly; only a run of them is reported
+    for _ in range(tasks.YTDLP_NOTIFY_AFTER - 1):
+        assert tasks.update_ytdlp() is False
+    assert _wait_for(ntfy, 1) == []
     tasks.update_ytdlp()
-    assert _wait_for(ntfy, 1) == ["Podcast: yt-dlp update failed"]
+    tasks.update_ytdlp()
+    assert _wait_for(ntfy, 1) == ["Podcast: yt-dlp update failed"]  # once, not on every retry
+    monkeypatch.setattr(tasks.subprocess, "run", run)
+    assert tasks.update_ytdlp() is True and tasks.YTDLP_STATUS["failures"] == 0
 
 
 def test_a_successful_poll_leaves_no_staging_folder(monkeypatch):

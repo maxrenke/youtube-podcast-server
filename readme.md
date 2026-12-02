@@ -87,7 +87,7 @@ All via env vars. Defaults shown.
 | `SUB_MAX_ITEMS`           | `10`                             | Entries from the top of a channel looked at per poll. 0 = all. Playlists default to all. |
 | `ARCHIVE_DELETE_DAYS`     | `14`                             | Delete episodes archived in Pocket Casts this many days (needs `python pocketcasts.py login`). |
 | `ARCHIVE_CHECK_HOURS`     | `6`                              | How often Pocket Casts is asked what is archived.                                    |
-| `YTDLP_UPDATE_HOURS`      | `24`                             | How often yt-dlp updates itself while the server runs. 0 = only at start.            |
+| `YTDLP_UPDATE_HOURS`      | `24`                             | How often yt-dlp updates itself while the server runs. 0 = only at start. A failed update (often GitHub's rate limit) is retried hourly; ntfy is told after 6 failures in a row. |
 | `KEEP_DAYS`               | `0`                              | Delete episodes added more than this many days ago. 0 = off.                         |
 | `KEEP_COUNT`              | `0`                              | Keep only this many newest episodes. 0 = off.                                        |
 | `RETRY_DELAY_SECONDS`     | `60`                             | Wait before the one retry of a failed single download.                               |

@@ -59,7 +59,11 @@ RETRY_DELAY_SECONDS = int(os.environ.get("RETRY_DELAY_SECONDS", "60"))
 # YouTube changes break old yt-dlp builds and the container can run for weeks,
 # so yt-dlp updates itself this often while the server runs (0 = never).
 YTDLP_UPDATE_HOURS = float(os.environ.get("YTDLP_UPDATE_HOURS", "24"))
-YTDLP_STATUS: dict = {"version": None, "checked": None, "result": None}
+YTDLP_STATUS: dict = {"version": None, "checked": None, "result": None, "failures": 0}
+# A failed update (often GitHub's rate limit for the home address) is retried
+# hourly; ntfy hears about it only after this many failures in a row.
+YTDLP_RETRY_HOURS = 1
+YTDLP_NOTIFY_AFTER = 6
 # Sites a download or subscription may point at (the host or any subdomain). "*" = any site.
 ALLOWED_HOSTS = [
     h.strip().lower()
@@ -853,8 +857,8 @@ def _worker(q: "Queue[dict]") -> None:
             q.task_done()
 
 
-def update_ytdlp() -> None:
-    """Run ``yt-dlp -U`` and keep its outcome in YTDLP_STATUS (shown on /health)."""
+def update_ytdlp() -> bool:
+    """Run ``yt-dlp -U`` and keep its outcome in YTDLP_STATUS (shown on /health). True if it worked."""
     try:
         run = subprocess.run(["yt-dlp", "-U"], check=False, capture_output=True, text=True, timeout=300)
         lines = [ln.strip() for ln in (run.stdout + run.stderr).splitlines() if ln.strip()]
@@ -864,10 +868,15 @@ def update_ytdlp() -> None:
                                  timeout=60).stdout.strip()
     except (OSError, subprocess.SubprocessError) as e:
         result, failed, version = f"yt-dlp -U failed: {e}", True, ""
-    YTDLP_STATUS.update(version=version or YTDLP_STATUS["version"], checked=_now_iso(), result=result)
+    failures = YTDLP_STATUS["failures"] + 1 if failed else 0
+    YTDLP_STATUS.update(version=version or YTDLP_STATUS["version"], checked=_now_iso(), result=result,
+                        failures=failures)
     print(f"[yt-dlp -U] {result}", flush=True)
-    if failed:
-        notify.send("Podcast: yt-dlp update failed", result[:300], "default", "warning")
+    if failures == YTDLP_NOTIFY_AFTER:
+        notify.send("Podcast: yt-dlp update failed",
+                    f"{failures} tries in a row, still on {YTDLP_STATUS['version']}\n{result[:300]}",
+                    "default", "warning")
+    return not failed
 
 
 def _scheduler() -> None:
@@ -877,8 +886,8 @@ def _scheduler() -> None:
         try:
             now = time.time()
             if YTDLP_UPDATE_HOURS > 0 and now >= next_update:
-                next_update = now + YTDLP_UPDATE_HOURS * 3600
-                update_ytdlp()
+                ok = update_ytdlp()
+                next_update = now + (YTDLP_UPDATE_HOURS if ok else YTDLP_RETRY_HOURS) * 3600
                 now = time.time()
             due: list[dict] = []
             with SUBS_LOCK:
