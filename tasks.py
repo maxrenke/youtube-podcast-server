@@ -15,9 +15,8 @@ State on disk (``STATE_DIR``, keep it on a mounted volume):
 
 A daemon thread (``_scheduler``) wakes every ``SCHEDULER_TICK_SECONDS``,
 enqueues a poll for every subscription whose ``next_poll`` has passed,
-applies the retention limits (``KEEP_DAYS`` / ``KEEP_COUNT``), once a day
-updates yt-dlp (``YTDLP_UPDATE_HOURS``) and every ``SPONSORBLOCK_CHECK_HOURS``
-re-trims recent episodes whose SponsorBlock segments arrived after the download.
+applies the retention limits (``KEEP_DAYS`` / ``KEEP_COUNT``) and once a day
+updates yt-dlp (``YTDLP_UPDATE_HOURS``).
 """
 
 import hashlib
@@ -73,11 +72,6 @@ YTDLP_RETRY_HOURS = 1
 # filler, music_offtopic.
 SPONSORBLOCK_REMOVE = os.environ.get("SPONSORBLOCK_REMOVE", "sponsor,selfpromo,intro,outro").strip()
 SPONSORBLOCK_API = os.environ.get("SPONSORBLOCK_API", "https://sponsor.ajay.app").rstrip("/")
-# Viewers submit segments in the hours and days after an upload, so episodes
-# added in the last SPONSORBLOCK_RECHECK_DAYS are asked about again every
-# SPONSORBLOCK_CHECK_HOURS and fetched again, trimmed, when more can be cut.
-SPONSORBLOCK_RECHECK_DAYS = float(os.environ.get("SPONSORBLOCK_RECHECK_DAYS", "3"))
-SPONSORBLOCK_CHECK_HOURS = float(os.environ.get("SPONSORBLOCK_CHECK_HOURS", "6"))
 SPONSORBLOCK_MIN_GAIN = 5  # seconds; smaller changes are votes nudging a segment, not worth a re-fetch
 YTDLP_NOTIFY_AFTER = 6
 # Sites a download or subscription may point at (the host or any subdomain). "*" = any site.
@@ -1026,17 +1020,12 @@ def update_ytdlp() -> bool:
 def _scheduler() -> None:
     """Wake on a fixed tick: update yt-dlp when due, enqueue polls for due subscriptions, apply retention."""
     next_update = 0.0
-    next_sponsorblock = 0.0
     while True:
         try:
             now = time.time()
             if YTDLP_UPDATE_HOURS > 0 and now >= next_update:
                 ok = update_ytdlp()
                 next_update = now + (YTDLP_UPDATE_HOURS if ok else YTDLP_RETRY_HOURS) * 3600
-                now = time.time()
-            if SPONSORBLOCK_CHECK_HOURS > 0 and now >= next_sponsorblock:
-                next_sponsorblock = now + SPONSORBLOCK_CHECK_HOURS * 3600
-                sponsorblock_check(SPONSORBLOCK_RECHECK_DAYS)
                 now = time.time()
             due: list[dict] = []
             with SUBS_LOCK:

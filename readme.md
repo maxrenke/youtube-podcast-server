@@ -88,8 +88,6 @@ All via env vars. Defaults shown.
 | `ARCHIVE_DELETE_DAYS`     | `14`                             | Delete episodes archived in Pocket Casts this many days (needs `python pocketcasts.py login`). |
 | `ARCHIVE_CHECK_HOURS`     | `6`                              | How often Pocket Casts is asked what is archived.                                    |
 | `SPONSORBLOCK_REMOVE`     | `sponsor,selfpromo,intro,outro`  | SponsorBlock categories cut out of the audio (see [Cutting ads, intros and outros](#cutting-ads-intros-and-outros)). Empty = off. |
-| `SPONSORBLOCK_RECHECK_DAYS` | `3`                            | Episodes added this recently are asked about again for newly submitted segments. |
-| `SPONSORBLOCK_CHECK_HOURS` | `6`                             | How often that re-check runs. 0 = never. |
 | `YTDLP_UPDATE_HOURS`      | `24`                             | How often yt-dlp updates itself while the server runs. 0 = only at start. A failed update (often GitHub's rate limit) is retried hourly; ntfy is told after 6 failures in a row. |
 | `KEEP_DAYS`               | `0`                              | Delete episodes added more than this many days ago. 0 = off.                         |
 | `KEEP_COUNT`              | `0`                              | Keep only this many newest episodes. 0 = off.                                        |
@@ -394,14 +392,14 @@ characters of the video id's SHA-256, so the service does not learn which video
 it is. The episode's duration and chapter times are those of the cut audio, and
 its info.json records what was cut (`sponsorblock`).
 
-Segments are often submitted hours or days after an upload. Every
-`SPONSORBLOCK_CHECK_HOURS` the server asks again about episodes added in the
-last `SPONSORBLOCK_RECHECK_DAYS`, and when at least 5 more seconds can be cut
-it fetches the episode again, trimmed, on the subscription queue (a
-"retrim" task) and replaces the file, keeping its place in the feed. Episodes
-archived in Pocket Casts are left alone. A podcast app that already downloaded
-the old file keeps it until you delete the download and fetch it again.
-`POST /sponsorblock/check` does the same for older episodes.
+Cutting happens once, when an episode is first downloaded; segments
+submitted later are not applied on their own. `POST /sponsorblock/check`
+fetches again, trimmed, every episode (or those added in the last N days)
+that SponsorBlock can now cut at least 5 more seconds of, on the subscription
+queue (a "retrim" task), replacing the file and keeping its place in the feed.
+Episodes archived in Pocket Casts are left alone. A podcast app that already
+downloaded the old file keeps it until you delete the download and fetch it
+again.
 
 If SponsorBlock does not answer, a video you added is retried once without
 cutting; a subscription tries the video again at its next poll.
