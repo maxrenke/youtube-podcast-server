@@ -751,7 +751,7 @@ async function loadLog(id){
   if(!r.ok){ $('logOut').textContent = 'This task is no longer kept by the server (it restarted).'; clearInterval(logTimer); return; }
   const t = await r.json(), out = $('logOut');
   $('logStatus').textContent = t.status; $('logStatus').className = 'pill ' + t.status;
-  $('logWhat').textContent = (t.type === 'subscription' ? 'Subscription check: ' : 'Video: ') + t.url;
+  $('logWhat').textContent = ({subscription: 'Subscription check: ', retrim: 'SponsorBlock re-trim: '}[t.type] || 'Video: ') + t.url;
   $('logCmd').textContent = t.command || '(not started yet)';
   $('logStop').hidden = t.status !== 'downloading' && t.status !== 'queued';
   $('logAge').textContent = t.status === 'downloading' && t.progress_age >= 5
@@ -1363,6 +1363,16 @@ class Handler(BaseHTTPRequestHandler):
                 return
             task_id = enqueue_download(url)
             self._json(202, {"task_id": task_id})
+        elif self.path == "/sponsorblock/check":
+            # Re-trim episodes SponsorBlock can now cut more of; {"days": N} or {} for all of them.
+            data = self._read_json()
+            if data is None:
+                return
+            days = data.get("days")
+            if days is not None and (isinstance(days, bool) or not isinstance(days, (int, float)) or days < 0):
+                self._json(400, {"error": "days must be a number of days, or left out for every episode"})
+                return
+            self._json(202, {"queued": tasks.sponsorblock_check(days)})
         elif self.path.startswith("/subscriptions/") and self.path.endswith("/check"):
             task_id = tasks.check_subscription_now(unquote(self.path[len("/subscriptions/"):-len("/check")]))
             if task_id is None:

@@ -15,10 +15,12 @@ State on disk (``STATE_DIR``, keep it on a mounted volume):
 
 A daemon thread (``_scheduler``) wakes every ``SCHEDULER_TICK_SECONDS``,
 enqueues a poll for every subscription whose ``next_poll`` has passed,
-applies the retention limits (``KEEP_DAYS`` / ``KEEP_COUNT``) and once a day
-updates yt-dlp (``YTDLP_UPDATE_HOURS``).
+applies the retention limits (``KEEP_DAYS`` / ``KEEP_COUNT``), once a day
+updates yt-dlp (``YTDLP_UPDATE_HOURS``) and every ``SPONSORBLOCK_CHECK_HOURS``
+re-trims recent episodes whose SponsorBlock segments arrived after the download.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -27,6 +29,9 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from collections import deque
 from datetime import UTC, datetime
@@ -63,6 +68,17 @@ YTDLP_STATUS: dict = {"version": None, "checked": None, "result": None, "failure
 # A failed update (often GitHub's rate limit for the home address) is retried
 # hourly; ntfy hears about it only after this many failures in a row.
 YTDLP_RETRY_HOURS = 1
+# SponsorBlock (https://sponsor.ajay.app): segments of these categories are cut
+# out of the audio. Comma list, empty = off. Others: interaction, preview,
+# filler, music_offtopic.
+SPONSORBLOCK_REMOVE = os.environ.get("SPONSORBLOCK_REMOVE", "sponsor,selfpromo,intro,outro").strip()
+SPONSORBLOCK_API = os.environ.get("SPONSORBLOCK_API", "https://sponsor.ajay.app").rstrip("/")
+# Viewers submit segments in the hours and days after an upload, so episodes
+# added in the last SPONSORBLOCK_RECHECK_DAYS are asked about again every
+# SPONSORBLOCK_CHECK_HOURS and fetched again, trimmed, when more can be cut.
+SPONSORBLOCK_RECHECK_DAYS = float(os.environ.get("SPONSORBLOCK_RECHECK_DAYS", "3"))
+SPONSORBLOCK_CHECK_HOURS = float(os.environ.get("SPONSORBLOCK_CHECK_HOURS", "6"))
+SPONSORBLOCK_MIN_GAIN = 5  # seconds; smaller changes are votes nudging a segment, not worth a re-fetch
 YTDLP_NOTIFY_AFTER = 6
 # Sites a download or subscription may point at (the host or any subdomain). "*" = any site.
 ALLOWED_HOSTS = [
@@ -109,6 +125,7 @@ _PENDING = (STATUS_QUEUED, STATUS_DOWNLOADING)
 
 TYPE_VIDEO = "video"
 TYPE_SUBSCRIPTION = "subscription"
+TYPE_RETRIM = "retrim"  # fetch an episode again so newly submitted SponsorBlock segments are cut
 
 # Fields of yt-dlp's info.json the feed uses; the rest (formats, heatmaps,
 # automatic captions - hundreds of KB) is dropped when an episode is published.
@@ -116,6 +133,7 @@ _INFO_KEYS = (
     "id", "title", "description", "duration", "epoch", "timestamp", "upload_date",
     "channel", "uploader", "channel_url", "uploader_url", "webpage_url", "thumbnail",
 )
+ARCHIVED_FILE = os.path.join(STATE_DIR, "archived.json")  # written by pocketcasts.py
 
 
 def _now_iso() -> str:
@@ -509,11 +527,37 @@ def _trim_info(info_path: str) -> None:
     except (OSError, json.JSONDecodeError):
         return
     slim = {k: info[k] for k in _INFO_KEYS if info.get(k) is not None}
+    # yt-dlp writes info.json before it cuts the SponsorBlock segments, so its
+    # duration and chapter times are those of the uncut video.
+    cuts = _merge_cuts([(c.get("start_time") or 0, c.get("end_time") or 0)
+                        for c in (info.get("sponsorblock_chapters") or [])])
+    if cuts:
+        slim["sponsorblock"] = [[round(s, 3), round(e, 3)] for s, e in cuts]
+    if cuts and slim.get("duration"):
+        slim["duration"] = max(0, round(slim["duration"] - sum(e - s for s, e in cuts)))
     slim["chapters"] = [
-        {"start_time": c.get("start_time") or 0, "title": c.get("title") or ""}
+        {"start_time": _after_cuts(c.get("start_time") or 0, cuts), "title": c.get("title") or ""}
         for c in (info.get("chapters") or [])
+        # a chapter that was cut out entirely
+        if not any(s <= (c.get("start_time") or 0) and (c.get("end_time") or 0) <= e for s, e in cuts)
     ]
     _write_json(info_path, slim)
+
+
+def _merge_cuts(spans) -> list[tuple[float, float]]:
+    """Sorted, non-overlapping (start, end) spans."""
+    merged: list[tuple[float, float]] = []
+    for s, e in sorted((float(s), float(e)) for s, e in spans if e > s):
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _after_cuts(t: float, cuts) -> float:
+    """Where second ``t`` of the uncut video lands once ``cuts`` are removed."""
+    return round(max(0.0, t - sum(min(e, t) - s for s, e in cuts if s < t)), 3)
 
 
 def _publish(incoming_audio: str) -> str | None:
@@ -630,7 +674,7 @@ def _audio_args() -> list[str]:
     ]
 
 
-def _ytdlp_common_args(workdir: str) -> list[str]:
+def _ytdlp_common_args(workdir: str, sponsorblock: bool = True) -> list[str]:
     """Options shared by single and playlist downloads.
 
     Each episode ends up as three files with the same stem: the audio (``.m4a``
@@ -640,8 +684,12 @@ def _ytdlp_common_args(workdir: str) -> list[str]:
     """
     # "%(xx|literal)s" is yt-dlp's way to set a metadata field to a fixed string.
     album = FEED_TITLE.replace("%", "").replace(")", "").replace("|", "")
+    # yt-dlp asks SponsorBlock with the first characters of the video id's hash,
+    # so the service does not learn which video it is.
+    cut = ["--sponsorblock-remove", SPONSORBLOCK_REMOVE] if sponsorblock and SPONSORBLOCK_REMOVE else []
     return [
         *_audio_args(),
+        *cut,
         "--embed-metadata",
         "--embed-chapters",
         "--embed-thumbnail",
@@ -734,7 +782,10 @@ def _ytdlp_single(task: dict, workdir: str) -> str | None:
     """Download one video; returns the published mp3 path or None."""
     _prepare_workdir(workdir)
     # --playlist-items 1 is a backstop: whatever the address turns out to be, one item at most.
-    cmd = ["yt-dlp", *_ytdlp_common_args(workdir), "--no-playlist", "--playlist-items", "1", "--", task["url"]]
+    # If SponsorBlock was what failed last time, the retry goes without it.
+    sponsorblock = "SponsorBlock" not in (task.get("error") or "")
+    cmd = ["yt-dlp", *_ytdlp_common_args(workdir, sponsorblock), "--no-playlist", "--playlist-items", "1",
+           "--", task["url"]]
     paths, error = _run_ytdlp(cmd, task, 60 * 60, workdir)
     if error and not paths:
         raise RuntimeError(error)
@@ -782,6 +833,94 @@ def _handle_video_task(task: dict) -> None:
     shutil.rmtree(workdir, ignore_errors=True)
 
 
+def _handle_retrim_task(task: dict) -> None:
+    """Fetch an episode again, now with its SponsorBlock segments cut, in place of the old file."""
+    workdir = os.path.join(INCOMING_DIR, task["id"])
+    final_path = _ytdlp_single(task, workdir)
+    if not final_path:
+        raise RuntimeError("No audio produced")
+    stem = os.path.splitext(os.path.basename(final_path))[0]
+    # Keep its place in the feed: a hand-added episode is dated by when it was added.
+    info_path = os.path.join(DOWNLOAD_DIR, stem + ".info.json")
+    try:
+        with open(info_path, encoding="utf-8") as f:
+            info = json.load(f)
+        info["epoch"] = task["added"]
+        _write_json(info_path, info)
+    except (OSError, json.JSONDecodeError):
+        pass
+    if stem != task["stem"]:  # the title changed on YouTube since
+        _remove_files(task["stem"])
+    task["filename"] = os.path.basename(final_path)
+    shutil.rmtree(workdir, ignore_errors=True)
+
+
+def _sponsor_segments(video_id: str) -> list[tuple[float, float]] | None:
+    """Current SponsorBlock cuts for a video (merged), [] if none, None if SponsorBlock could not be asked."""
+    categories = [c.strip() for c in SPONSORBLOCK_REMOVE.split(",") if c.strip()]
+    prefix = hashlib.sha256(video_id.encode()).hexdigest()[:4]  # k-anonymity: many videos share it
+    url = (f"{SPONSORBLOCK_API}/api/skipSegments/{prefix}"
+           f"?categories={urllib.parse.quote(json.dumps(categories))}&actionTypes=%5B%22skip%22%5D")
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "youtube-podcast-server"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            videos = json.load(r)
+    except urllib.error.HTTPError as e:
+        return [] if e.code == 404 else None
+    except (OSError, ValueError):
+        return None
+    for v in videos:
+        if v.get("videoID") == video_id:
+            return _merge_cuts(s["segment"] for s in v.get("segments") or [])
+    return []
+
+
+def sponsorblock_check(days: float | None) -> int:
+    """Queue a re-trim for each episode SponsorBlock can now cut more of.
+
+    ``days`` limits it to episodes added that recently; None looks at all of
+    them. Episodes archived in Pocket Casts (waiting to be deleted) are
+    skipped. Returns how many were queued.
+    """
+    if not SPONSORBLOCK_REMOVE:
+        return 0
+    try:
+        with open(ARCHIVED_FILE, encoding="utf-8") as f:
+            archived = set(json.load(f))
+    except (OSError, json.JSONDecodeError):
+        archived = set()
+    with TASKS_LOCK:
+        pending = {t.get("video_id") for t in TASKS.values() if t["type"] == TYPE_RETRIM and t["status"] in _PENDING}
+    cutoff = 0.0 if days is None else time.time() - days * 86400
+    queued = 0
+    for ep in _episodes_on_disk():
+        if ep["added"] < cutoff or ep["stem"] in archived or ep["video_id"] in pending:
+            continue
+        try:
+            with open(os.path.join(DOWNLOAD_DIR, ep["stem"] + ".info.json"), encoding="utf-8") as f:
+                info = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not info.get("webpage_url"):
+            continue
+        cuts = _sponsor_segments(ep["video_id"])
+        if cuts is None:
+            print("[sponsorblock] SponsorBlock did not answer; trying again next time", flush=True)
+            return queued
+        done = sum(e - s for s, e in info.get("sponsorblock") or [])
+        if sum(e - s for s, e in cuts) - done < SPONSORBLOCK_MIN_GAIN:
+            continue
+        _record_task({
+            "id": str(uuid.uuid4()), "type": TYPE_RETRIM, "url": info["webpage_url"],
+            "video_id": ep["video_id"], "stem": ep["stem"], "added": ep["added"],
+            "status": STATUS_QUEUED, "created": _now_iso(), "attempts": 0, "filename": None, "error": None,
+        })
+        queued += 1
+    if queued:
+        print(f"[sponsorblock] {queued} episode(s) queued to be trimmed again", flush=True)
+    return queued
+
+
 def _handle_subscription_task(task: dict) -> None:
     sub_id = task["subscription_id"]
     workdir = os.path.join(INCOMING_DIR, "sub-" + sub_id)
@@ -818,6 +957,8 @@ def _run_task(task: dict) -> None:
         _handle_video_task(task)
     elif task["type"] == TYPE_SUBSCRIPTION:
         _handle_subscription_task(task)
+    elif task["type"] == TYPE_RETRIM:
+        _handle_retrim_task(task)
     else:
         raise RuntimeError(f"unknown task type: {task['type']}")
 
@@ -836,7 +977,7 @@ def _worker(q: "Queue[dict]") -> None:
         except Exception as e:  # noqa: BLE001 - one bad task must not kill the worker
             if task.get("cancelled"):
                 _set(task, status=STATUS_CANCELLED, ended=_now_iso(), error=None)
-                if task["type"] == TYPE_VIDEO:
+                if task["type"] != TYPE_SUBSCRIPTION:
                     shutil.rmtree(os.path.join(INCOMING_DIR, task["id"]), ignore_errors=True)
                 continue
             error = str(e)[:2000]
@@ -849,6 +990,9 @@ def _worker(q: "Queue[dict]") -> None:
                 retry.start()
             else:
                 _set(task, status=STATUS_ERROR, error=error, ended=_now_iso())
+                if task["type"] == TYPE_RETRIM:
+                    # the untrimmed episode stays; the next check tries again
+                    shutil.rmtree(os.path.join(INCOMING_DIR, task["id"]), ignore_errors=True)
                 if task["type"] == TYPE_VIDEO:
                     shutil.rmtree(os.path.join(INCOMING_DIR, task["id"]), ignore_errors=True)
                     last_line = error.strip().splitlines()[-1] if error.strip() else "unknown error"
@@ -882,12 +1026,17 @@ def update_ytdlp() -> bool:
 def _scheduler() -> None:
     """Wake on a fixed tick: update yt-dlp when due, enqueue polls for due subscriptions, apply retention."""
     next_update = 0.0
+    next_sponsorblock = 0.0
     while True:
         try:
             now = time.time()
             if YTDLP_UPDATE_HOURS > 0 and now >= next_update:
                 ok = update_ytdlp()
                 next_update = now + (YTDLP_UPDATE_HOURS if ok else YTDLP_RETRY_HOURS) * 3600
+                now = time.time()
+            if SPONSORBLOCK_CHECK_HOURS > 0 and now >= next_sponsorblock:
+                next_sponsorblock = now + SPONSORBLOCK_CHECK_HOURS * 3600
+                sponsorblock_check(SPONSORBLOCK_RECHECK_DAYS)
                 now = time.time()
             due: list[dict] = []
             with SUBS_LOCK:

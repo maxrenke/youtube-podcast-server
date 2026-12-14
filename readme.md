@@ -87,6 +87,9 @@ All via env vars. Defaults shown.
 | `SUB_MAX_ITEMS`           | `10`                             | Entries from the top of a channel looked at per poll. 0 = all. Playlists default to all. |
 | `ARCHIVE_DELETE_DAYS`     | `14`                             | Delete episodes archived in Pocket Casts this many days (needs `python pocketcasts.py login`). |
 | `ARCHIVE_CHECK_HOURS`     | `6`                              | How often Pocket Casts is asked what is archived.                                    |
+| `SPONSORBLOCK_REMOVE`     | `sponsor,selfpromo,intro,outro`  | SponsorBlock categories cut out of the audio (see [Cutting ads, intros and outros](#cutting-ads-intros-and-outros)). Empty = off. |
+| `SPONSORBLOCK_RECHECK_DAYS` | `3`                            | Episodes added this recently are asked about again for newly submitted segments. |
+| `SPONSORBLOCK_CHECK_HOURS` | `6`                             | How often that re-check runs. 0 = never. |
 | `YTDLP_UPDATE_HOURS`      | `24`                             | How often yt-dlp updates itself while the server runs. 0 = only at start. A failed update (often GitHub's rate limit) is retried hourly; ntfy is told after 6 failures in a row. |
 | `KEEP_DAYS`               | `0`                              | Delete episodes added more than this many days ago. 0 = off.                         |
 | `KEEP_COUNT`              | `0`                              | Keep only this many newest episodes. 0 = off.                                        |
@@ -286,6 +289,17 @@ Removes the subscription. Does **not** delete already-downloaded episodes
 and does **not** clear the dedup archive (so re-subscribing won't re-download
 the same videos - delete `STATE_DIR/archive.txt` if you want a clean slate).
 
+### `POST /sponsorblock/check` - trim the backlog
+
+Queues a re-download of every episode SponsorBlock can now cut more of than
+was cut when it was fetched. Body `{}` for every episode, or `{"days": N}` for
+the ones added in the last N days. Answers `202 {"queued": N}`.
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{}' http://localhost:5757/sponsorblock/check
+```
+
 ### `GET /tasks` and `GET /tasks/<id>` - task history
 
 Every download (single-video or subscription poll) creates a task. Tasks that
@@ -369,6 +383,28 @@ Feed-level tags: `<image>`, `<itunes:image>`, `<itunes:summary>`,
 Podcast apps cache feeds on their own servers. After a change here, expect a
 delay (Pocket Casts: up to an hour or a manual refresh) before the app shows
 it, and already-downloaded episodes keep the file they have.
+
+## Cutting ads, intros and outros
+
+Every download cuts the [SponsorBlock](https://sponsor.ajay.app) segments
+viewers have marked: sponsor reads, self-promotion, intros and outros by default
+(`SPONSORBLOCK_REMOVE`; the other categories are `interaction`, `preview`,
+`filler` and `music_offtopic`). yt-dlp asks SponsorBlock with the first four
+characters of the video id's SHA-256, so the service does not learn which video
+it is. The episode's duration and chapter times are those of the cut audio, and
+its info.json records what was cut (`sponsorblock`).
+
+Segments are often submitted hours or days after an upload. Every
+`SPONSORBLOCK_CHECK_HOURS` the server asks again about episodes added in the
+last `SPONSORBLOCK_RECHECK_DAYS`, and when at least 5 more seconds can be cut
+it fetches the episode again, trimmed, on the subscription queue (a
+"retrim" task) and replaces the file, keeping its place in the feed. Episodes
+archived in Pocket Casts are left alone. A podcast app that already downloaded
+the old file keeps it until you delete the download and fetch it again.
+`POST /sponsorblock/check` does the same for older episodes.
+
+If SponsorBlock does not answer, a video you added is retried once without
+cutting; a subscription tries the video again at its next poll.
 
 ## Removing episodes
 

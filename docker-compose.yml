@@ -34,6 +34,8 @@ services:
       - SUB_MAX_ITEMS=${SUB_MAX_ITEMS:-10}
       # Delete episodes archived in Pocket Casts this long (see pocketcasts.py; needs its login).
       - ARCHIVE_DELETE_DAYS=${ARCHIVE_DELETE_DAYS:-14}
+      # Cut these SponsorBlock categories out of the audio; empty = off.
+      - SPONSORBLOCK_REMOVE=${SPONSORBLOCK_REMOVE-sponsor,selfpromo,intro,outro}
       - KEEP_DAYS=${KEEP_DAYS:-0}
       - KEEP_COUNT=${KEEP_COUNT:-0}
       - ALLOWED_HOSTS=${ALLOWED_HOSTS:-youtube.com,youtu.be,youtube-nocookie.com}

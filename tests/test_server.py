@@ -1093,3 +1093,149 @@ def test_an_episode_active_in_a_second_follow_of_the_feed_is_kept(monkeypatch):
         for path in (pocketcasts.ACCOUNT_FILE, pocketcasts.SEEN_FILE):
             if os.path.exists(path):
                 os.remove(path)
+
+
+# --- SponsorBlock ---------------------------------------------------------------
+
+def test_published_info_is_for_the_trimmed_audio():
+    workdir = os.path.join(tasks.INCOMING_DIR, "task-sb")
+    os.makedirs(workdir, exist_ok=True)
+    base = os.path.join(workdir, "T [vid00000008]")
+    with open(base + ".m4a", "wb") as f:
+        f.write(b"audio")
+    with open(base + ".info.json", "w", encoding="utf-8") as f:
+        json.dump({"id": "vid00000008", "title": "T", "duration": 1000,
+                   "chapters": [{"start_time": 0, "end_time": 100, "title": "Intro"},
+                                {"start_time": 100, "end_time": 150, "title": "Sponsor"},
+                                {"start_time": 150, "end_time": 1000, "title": "Talk"}],
+                   # overlapping segments are one cut: 0-30 and 100-160
+                   "sponsorblock_chapters": [{"start_time": 0, "end_time": 20, "category": "intro"},
+                                             {"start_time": 10, "end_time": 30, "category": "intro"},
+                                             {"start_time": 100, "end_time": 160, "category": "sponsor"}]}, f)
+    tasks._publish(base + ".m4a")
+    with open(os.path.join(tasks.DOWNLOAD_DIR, "T [vid00000008].info.json"), encoding="utf-8") as f:
+        info = json.load(f)
+    assert info["duration"] == 910
+    assert info["sponsorblock"] == [[0, 30], [100, 160]]
+    assert info["chapters"] == [{"start_time": 0, "title": "Intro"}, {"start_time": 70, "title": "Talk"}]
+
+
+def test_downloads_cut_sponsorblock_segments_unless_sponsorblock_failed(monkeypatch):
+    seen = []
+    monkeypatch.setattr(tasks, "_run_ytdlp", lambda cmd, *a, **k: (seen.append(cmd), (["x.m4a"], ""))[1])
+    workdir = os.path.join(tasks.INCOMING_DIR, "task-args")
+    tasks._ytdlp_single({"url": "https://youtu.be/abc", "error": None}, workdir)
+    tasks._ytdlp_single({"url": "https://youtu.be/abc",
+                         "error": "ERROR: Unable to communicate with SponsorBlock API"}, workdir)
+    first, retry = seen
+    assert first[first.index("--sponsorblock-remove") + 1] == "sponsor,selfpromo,intro,outro"
+    assert "--sponsorblock-remove" not in retry
+
+
+def test_sponsorblock_is_asked_by_hash_prefix(monkeypatch):
+    import hashlib
+    from http.server import BaseHTTPRequestHandler
+    asked = []
+
+    class Api(BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(self.path)
+            if "/" + hashlib.sha256(b"nosegments1").hexdigest()[:4] + "?" in self.path:
+                self.send_response(404)
+                self.end_headers()
+                return
+            body = json.dumps([
+                {"videoID": "someoneelse", "segments": [{"segment": [0, 500]}]},
+                {"videoID": "vid00000001", "segments": [{"segment": [60, 120]}, {"segment": [5, 15.5]}]},
+            ]).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Api)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    monkeypatch.setattr(tasks, "SPONSORBLOCK_API", f"http://127.0.0.1:{httpd.server_address[1]}")
+    try:
+        assert tasks._sponsor_segments("vid00000001") == [(5, 15.5), (60, 120)]
+        assert tasks._sponsor_segments("nosegments1") == []
+        assert all("vid00000001" not in p for p in asked)  # only the prefix leaves the server
+        assert urllib.parse.unquote(asked[0]).endswith(
+            '?categories=["sponsor", "selfpromo", "intro", "outro"]&actionTypes=["skip"]')
+    finally:
+        httpd.shutdown()
+    assert tasks._sponsor_segments("vid00000001") is None  # nobody answering
+
+
+def test_recent_episodes_with_new_segments_are_trimmed_again(monkeypatch):
+    monkeypatch.setattr(tasks, "SUB_QUEUE", tasks.Queue())  # no worker drains this one
+    now = time.time()
+    stems = {vid: _add_episode(vid, "Ep " + vid, "Channel A", added, ext=".m4a") for vid, added in (
+        ("vid00000001", now - 3600),        # new segments since the download: re-trim
+        ("vid00000002", now - 3600),        # already cut as much as there is
+        ("vid00000003", now - 3600),        # archived in Pocket Casts, about to go
+        ("vid00000004", now - 10 * 86400),  # too old for the regular check
+        ("vid00000005", now - 3600),        # a vote nudged a segment by 2 s
+    )}
+    for vid, done in (("vid00000002", [[0, 60]]), ("vid00000005", [[0, 58]])):
+        path = os.path.join(tasks.DOWNLOAD_DIR, stems[vid] + ".info.json")
+        with open(path, encoding="utf-8") as f:
+            info = json.load(f)
+        info["sponsorblock"] = done
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(info, f)
+    with open(tasks.ARCHIVED_FILE, "w", encoding="utf-8") as f:
+        json.dump({stems["vid00000003"]: now}, f)
+    monkeypatch.setattr(tasks, "_sponsor_segments", lambda vid: [(0, 60)])
+    try:
+        assert tasks.sponsorblock_check(3) == 1
+        assert tasks.sponsorblock_check(3) == 0  # already queued
+        queued = [t for t in tasks.TASKS.values() if t["type"] == tasks.TYPE_RETRIM]
+        assert [(t["video_id"], t["stem"], t["url"]) for t in queued] == [
+            ("vid00000001", stems["vid00000001"], "https://www.youtube.com/watch?v=vid00000001")]
+        assert tasks.sponsorblock_check(None) == 1  # the whole backlog adds the old one
+        monkeypatch.setattr(tasks, "_sponsor_segments", lambda vid: None)
+        for t in [t for t in tasks.TASKS.values() if t["type"] == tasks.TYPE_RETRIM]:
+            tasks.TASKS.pop(t["id"])
+        assert tasks.sponsorblock_check(3) == 0  # SponsorBlock down: nothing queued, no error
+    finally:
+        os.remove(tasks.ARCHIVED_FILE)
+        for t in [t for t in tasks.TASKS.values() if t["type"] == tasks.TYPE_RETRIM]:
+            tasks.TASKS.pop(t["id"])
+        tasks._save_tasks()
+
+
+def test_a_retrim_replaces_the_episode_and_keeps_its_place(monkeypatch):
+    old = _add_episode("vid00000001", "Old title", "Channel A", 1000, ext=".m4a")
+
+    def fetch(task, workdir):  # YouTube renamed the video since
+        new = os.path.join(tasks.DOWNLOAD_DIR, "New title [vid00000001]")
+        with open(new + ".m4a", "wb") as f:
+            f.write(b"trimmed")
+        with open(new + ".info.json", "w", encoding="utf-8") as f:
+            json.dump({"id": "vid00000001", "title": "New title", "epoch": 99999, "sponsorblock": [[0, 60]]}, f)
+        return new + ".m4a"
+    monkeypatch.setattr(tasks, "_ytdlp_single", fetch)
+    task = {"id": "r1", "url": "https://www.youtube.com/watch?v=vid00000001", "stem": old, "added": 1000}
+    tasks._handle_retrim_task(task)
+    assert sorted(f for f in os.listdir(tasks.DOWNLOAD_DIR) if not f.startswith(".")) == ["New title [vid00000001].info.json",
+                                                      "New title [vid00000001].m4a"]
+    with open(os.path.join(tasks.DOWNLOAD_DIR, "New title [vid00000001].info.json"), encoding="utf-8") as f:
+        assert json.load(f)["epoch"] == 1000
+    assert task["filename"] == "New title [vid00000001].m4a"
+
+
+def test_sponsorblock_backlog_endpoint(base_url, monkeypatch):
+    calls = []
+    monkeypatch.setattr(tasks, "sponsorblock_check", lambda days: calls.append(days) or 7)
+    url = f"{base_url}/sponsorblock/check"
+    assert _request(url, "POST", {}, {"Content-Type": "application/json"})[0] == 401
+    status, _, body = _request(url, "POST", {}, AUTH)
+    assert (status, json.loads(body)) == (202, {"queued": 7})
+    assert _request(url, "POST", {"days": 30}, AUTH)[0] == 202
+    for bad in ({"days": "30"}, {"days": -1}, {"days": True}):
+        assert _request(url, "POST", bad, AUTH)[0] == 400
+    assert calls == [None, 30]
