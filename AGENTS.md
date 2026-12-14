@@ -8,7 +8,7 @@ See `readme.md` for the API, configuration and metadata details, and `youtube-po
 
 ## Tech Stack
 
-- **Language**: Python 3.11+ (image uses 3.12); stdlib only, no requirements.txt
+- **Language**: Python 3.11+ (image uses 3.12); stdlib only, no requirements.txt (the image adds onnxruntime + Silero VAD for trimming music off episode ends; without them that step is skipped)
 - **Dependencies**: yt-dlp (YouTube downloading), ffmpeg (audio processing)
 - **Built-in modules**: http.server, socketserver, urllib, xml.sax.saxutils
 - **Container**: Docker

@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1239,3 +1240,100 @@ def test_sponsorblock_backlog_endpoint(base_url, monkeypatch):
     for bad in ({"days": "30"}, {"days": -1}, {"days": True}):
         assert _request(url, "POST", bad, AUTH)[0] == 400
     assert calls == [None, 30]
+
+
+
+# --- Trimming the ends ----------------------------------------------------------
+
+def _ch(*spans):
+    return [{"start": s, "end": e, "title": t} for s, e, t in spans]
+
+
+@pytest.mark.parametrize("chapters, expected", [
+    (_ch((0, 72, "Intro"), (72, 500, "Talk"), (500, 525, "Show outro")), (72, 500)),
+    (_ch((0, 200, "Intro"), (200, 500, "Talk"), (500, 525, "Outro")), (0, 500)),  # a long Intro is talk
+    (_ch((0, 30, "Intro and cold open"), (30, 525, "Talk")), (0, 525)),           # not just an intro
+    (_ch((0, 30, "Talk"), (30, 60, "Intro"), (60, 525, "More")), (0, 525)),       # only at the ends
+    (_ch((0, 525, "Intro")), (0, 525)),                                           # the only chapter
+    ([], (0, 525)),
+])
+def test_intro_and_outro_chapters(chapters, expected):
+    assert tasks._chapter_ends(chapters, 525) == expected
+
+
+def test_speech_span_ignores_blips():
+    frames = int(1 / tasks._VAD_FRAME)  # one second
+    probs = [0.0] * (5 * frames) + [0.9] * 3 + [0.0] * (5 * frames)  # a sung word over the theme
+    probs += [0.9] * (20 * frames) + [0.1] * (8 * frames)
+    assert tasks._speech_span(probs) == ((10 * frames + 3) * tasks._VAD_FRAME, (30 * frames + 3) * tasks._VAD_FRAME)
+    assert tasks._speech_span([0.2] * (10 * frames)) is None
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
+def test_trim_ends_cuts_intro_outro_and_music(monkeypatch, tmp_path):
+    meta = tmp_path / "meta.txt"
+    meta.write_text(";FFMETADATA1\n" + "".join(
+        f"[CHAPTER]\nTIMEBASE=1/1000\nSTART={s * 1000}\nEND={e * 1000}\ntitle={t}\n"
+        for s, e, t in ((0, 10, "Intro"), (10, 30, "Part one"), (30, 50, "Part two"), (50, 60, "Outro"))))
+    audio, cover = str(tmp_path / "T [vid00000001].m4a"), str(tmp_path / "c.jpg")
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=red:s=64x64", "-frames:v", "1", cover],
+                   check=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=60",
+                    "-f", "ffmetadata", "-i", str(meta), "-i", cover, "-map", "0:a", "-map", "2:v",
+                    "-map_chapters", "1", "-c:a", "aac", "-c:v", "copy", "-disposition:v", "attached_pic",
+                    "-metadata", "title=T", audio], check=True)
+    os.remove(cover)
+    frames = int(1 / tasks._VAD_FRAME)
+    windows = []
+
+    def probs(path, start, seconds, until_speech=False):  # music for 2 s after the intro, and for the last 5 s before the outro
+        windows.append((round(start), round(seconds)))
+        if start < 20:
+            return [0.0] * (2 * frames) + [0.9] * (int(seconds) - 2) * frames
+        return [0.9] * (int(seconds) - 5) * frames + [0.0] * (5 * frames)
+    monkeypatch.setattr(tasks, "_speech_probs", probs)
+    ends = tasks._trim_ends(audio)
+    assert windows == [(10, 20), (30, 20)]  # between the cut chapters, half of what is left each
+    head = 10 + 2 * frames * tasks._VAD_FRAME - 0.3  # 0.3 s kept before the first word
+    end = 30 + 15 * frames * tasks._VAD_FRAME + 0.5  # and 0.5 s after the last
+    assert ends["head"] == pytest.approx(head)
+    assert ends["tail"] == pytest.approx(60 - end)
+    assert ends["duration"] == pytest.approx(end - head, abs=0.05)  # AAC frames are 23 ms
+    duration, chapters = tasks._probe(audio)
+    assert duration == pytest.approx(end - head, abs=0.05)
+    assert [(c["title"], round(c["start"], 1)) for c in chapters] == [("Part one", 0), ("Part two", 18.3)]
+    assert [c["title"] for c in ends["chapters"]] == ["Part one", "Part two"]
+    streams = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name:format_tags=title",
+                              "-of", "csv=p=0", audio], capture_output=True, text=True, check=True).stdout
+    assert "mjpeg" in streams and "T" in streams  # cover and tags kept
+    assert sorted(os.listdir(tmp_path)) == ["T [vid00000001].m4a", "meta.txt"]
+
+    monkeypatch.setattr(tasks, "_speech_probs", lambda *a, **k: [0.9] * (20 * frames))
+    assert tasks._trim_ends(audio) is None  # nothing left to cut
+
+
+def test_trim_ends_leaves_a_file_it_cannot_read(tmp_path, capsys):
+    audio = tmp_path / "x.m4a"
+    audio.write_bytes(b"not audio")
+    assert tasks._trim_ends(str(audio)) is None
+    assert audio.read_bytes() == b"not audio"
+    assert "left as is" in capsys.readouterr().out
+
+
+def test_published_info_has_the_trimmed_duration_and_chapters(monkeypatch):
+    workdir = os.path.join(tasks.INCOMING_DIR, "task-ends")
+    os.makedirs(workdir, exist_ok=True)
+    base = os.path.join(workdir, "T [vid00000007]")
+    with open(base + ".m4a", "wb") as f:
+        f.write(b"audio")
+    with open(base + ".info.json", "w", encoding="utf-8") as f:
+        json.dump({"id": "vid00000007", "title": "T", "duration": 600,
+                   "chapters": [{"start_time": 0, "end_time": 60, "title": "Intro"},
+                                {"start_time": 60, "end_time": 600, "title": "Talk"}]}, f)
+    monkeypatch.setattr(tasks, "_trim_ends", lambda path: {
+        "duration": 530.4, "head": 62.3, "tail": 7.3, "chapters": [{"start": 0, "end": 530.4, "title": "Talk"}]})
+    tasks._publish(base + ".m4a")
+    with open(os.path.join(tasks.DOWNLOAD_DIR, "T [vid00000007].info.json"), encoding="utf-8") as f:
+        info = json.load(f)
+    assert (info["duration"], info["chapters"], info["trimmed"]) == (530, [{"start_time": 0, "title": "Talk"}],
+                                                                    [62.3, 7.3])

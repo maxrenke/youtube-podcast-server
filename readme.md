@@ -88,6 +88,9 @@ All via env vars. Defaults shown.
 | `ARCHIVE_DELETE_DAYS`     | `14`                             | Delete episodes archived in Pocket Casts this many days (needs `python pocketcasts.py login`). |
 | `ARCHIVE_CHECK_HOURS`     | `6`                              | How often Pocket Casts is asked what is archived.                                    |
 | `SPONSORBLOCK_REMOVE`     | `sponsor,selfpromo,intro,outro`  | SponsorBlock categories cut out of the audio (see [Cutting ads, intros and outros](#cutting-ads-intros-and-outros)). Empty = off. |
+| `CHAPTER_CUT`             | intro/outro titles (see `tasks.py`) | Regex: a first or last chapter whose title matches is cut. Empty = off. |
+| `CHAPTER_CUT_MAX_SECONDS` | `120`                            | Longer matching chapters are kept (a long "Intro" is usually the start of the talk). |
+| `MUSIC_TRIM_WINDOW`       | `180`                            | Seconds at each end searched for music or silence before the first / after the last speech. 0 = off. |
 | `YTDLP_UPDATE_HOURS`      | `24`                             | How often yt-dlp updates itself while the server runs. 0 = only at start. A failed update (often GitHub's rate limit) is retried hourly; ntfy is told after 6 failures in a row. |
 | `KEEP_DAYS`               | `0`                              | Delete episodes added more than this many days ago. 0 = off.                         |
 | `KEEP_COUNT`              | `0`                              | Keep only this many newest episodes. 0 = off.                                        |
@@ -403,6 +406,25 @@ again.
 
 If SponsorBlock does not answer, a video you added is retried once without
 cutting; a subscription tries the video again at its next poll.
+
+Then the ends are trimmed, also without SponsorBlock:
+
+- **Intro and outro chapters.** A first or last chapter titled like "Intro",
+  "Outro", "Show outro", "Theme song", "End screen" or "Credits"
+  (`CHAPTER_CUT`) and no longer than 120 s (`CHAPTER_CUT_MAX_SECONDS`) is cut.
+  Chapters in the middle, and titles like "Intro and cold open", are kept.
+- **Music and silence at the ends.** [Silero VAD](https://github.com/snakers4/silero-vad),
+  a small speech detector run on the server's CPU, finds the first and last
+  second of speech within 180 s (`MUSIC_TRIM_WINDOW`) of each end; the theme
+  music or silence before and after is cut, keeping 0.3 s before the first
+  word and 0.5 s after the last. If there is no speech in that window nothing
+  is cut, and a trim that would take half the episode is refused. Singing
+  counts as speech, so a theme song with vocals stays.
+
+The cut is a stream copy (no re-encoding); the cover, tags and chapters are
+kept, with chapter times moved to match. info.json records it as `trimmed`
+([seconds from the start, seconds from the end]). If anything goes wrong, the
+episode is published as it was.
 
 ## Removing episodes
 

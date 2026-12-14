@@ -21,6 +21,13 @@ RUN useradd --uid 1000 --create-home app \
     && chown -R app:app /opt/yt-dlp /app
 ENV PATH=/opt/yt-dlp:$PATH
 
+# Speech detection for trimming music off the ends of episodes (MUSIC_TRIM_WINDOW):
+# Silero VAD's ONNX model, run with onnxruntime; the package itself would pull in torch.
+RUN pip install --no-cache-dir onnxruntime==1.32.0 \
+    && pip download --no-cache-dir --no-deps silero-vad==6.3 -d /tmp/silero \
+    && python -c "import glob, zipfile; open('/opt/silero_vad.onnx', 'wb').write(zipfile.ZipFile(glob.glob('/tmp/silero/*.whl')[0]).read('silero_vad/data/silero_vad.onnx'))" \
+    && rm -rf /tmp/silero
+
 COPY rss_downloader.py tasks.py auth.py notify.py pocketcasts.py artwork.jpg ./
 USER app
 

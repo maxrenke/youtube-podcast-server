@@ -73,6 +73,21 @@ YTDLP_RETRY_HOURS = 1
 SPONSORBLOCK_REMOVE = os.environ.get("SPONSORBLOCK_REMOVE", "sponsor,selfpromo,intro,outro").strip()
 SPONSORBLOCK_API = os.environ.get("SPONSORBLOCK_API", "https://sponsor.ajay.app").rstrip("/")
 SPONSORBLOCK_MIN_GAIN = 5  # seconds; smaller changes are votes nudging a segment, not worth a re-fetch
+# After SponsorBlock, the ends of each episode are trimmed: a first or last
+# chapter titled like an intro or outro (CHAPTER_CUT, a regex; empty = off) no
+# longer than CHAPTER_CUT_MAX_SECONDS - longer "Intro" chapters are usually the
+# start of the talk - and then music or silence before the first and after the
+# last speech within MUSIC_TRIM_WINDOW seconds of each end (0 = off).
+CHAPTER_CUT = os.environ.get(
+    "CHAPTER_CUT",
+    r"(?i)^\W*((show|video|stream)\s+)?(intro|outro|theme( song)?|end ?(card|screen)|credits)\W*$",
+).strip()
+CHAPTER_CUT_MAX_SECONDS = float(os.environ.get("CHAPTER_CUT_MAX_SECONDS", "120"))
+MUSIC_TRIM_WINDOW = float(os.environ.get("MUSIC_TRIM_WINDOW", "180"))
+VAD_MODEL = os.environ.get("VAD_MODEL", "/opt/silero_vad.onnx")  # Silero VAD, see the Dockerfile
+_VAD_FRAME = 512 / 16000  # seconds of audio per speech probability
+_vad_session = None
+_vad_lock = threading.Lock()
 YTDLP_NOTIFY_AFTER = 6
 # Sites a download or subscription may point at (the host or any subdomain). "*" = any site.
 ALLOWED_HOSTS = [
@@ -513,8 +528,12 @@ def subscription_video_ids() -> frozenset:
     return _ARCHIVE_CACHE["ids"]
 
 
-def _trim_info(info_path: str) -> None:
-    """Rewrite yt-dlp's info.json keeping only what the feed needs."""
+def _trim_info(info_path: str, ends: dict | None = None) -> None:
+    """Rewrite yt-dlp's info.json keeping only what the feed needs.
+
+    ``ends`` is what _trim_ends cut, if anything; its duration and chapters are
+    those of the finished file.
+    """
     try:
         with open(info_path, "r", encoding="utf-8") as f:
             info = json.load(f)
@@ -535,6 +554,10 @@ def _trim_info(info_path: str) -> None:
         # a chapter that was cut out entirely
         if not any(s <= (c.get("start_time") or 0) and (c.get("end_time") or 0) <= e for s, e in cuts)
     ]
+    if ends:
+        slim["duration"] = round(ends["duration"])
+        slim["chapters"] = [{"start_time": round(c["start"], 3), "title": c["title"]} for c in ends["chapters"]]
+        slim["trimmed"] = [round(ends["head"], 1), round(ends["tail"], 1)]
     _write_json(info_path, slim)
 
 
@@ -554,6 +577,155 @@ def _after_cuts(t: float, cuts) -> float:
     return round(max(0.0, t - sum(min(e, t) - s for s, e in cuts if s < t)), 3)
 
 
+def _probe(path: str) -> tuple[float, list[dict]]:
+    """Duration and chapters ({"start", "end", "title"}) of an audio file."""
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-show_chapters", "-of", "json", path],
+        capture_output=True, text=True, check=True, timeout=120,
+    ).stdout
+    data = json.loads(out)
+    chapters = [{"start": float(c["start_time"]), "end": float(c["end_time"]),
+                 "title": (c.get("tags") or {}).get("title", "")} for c in data.get("chapters") or []]
+    return float(data["format"]["duration"]), chapters
+
+
+def _chapter_ends(chapters: list[dict], duration: float) -> tuple[float, float]:
+    """Where the audio should start and end once an intro or outro chapter is cut."""
+    start, end = 0.0, duration
+    if not CHAPTER_CUT or len(chapters) < 2:
+        return start, end
+    rx = re.compile(CHAPTER_CUT)
+    first, last = chapters[0], chapters[-1]
+    if rx.search(first["title"]) and first["end"] - first["start"] <= CHAPTER_CUT_MAX_SECONDS:
+        start = first["end"]
+    if rx.search(last["title"]) and last["end"] - last["start"] <= CHAPTER_CUT_MAX_SECONDS:
+        end = last["start"]
+    return start, end
+
+
+def _speech_probs(path: str, start: float, seconds: float, until_speech: bool = False) -> list[float] | None:
+    """Silero VAD speech probability for each 32 ms of a stretch of the file; None if it can't run.
+
+    With ``until_speech`` it stops after the first two seconds of mostly speech.
+    """
+    global _vad_session
+    try:
+        import numpy as np
+        import onnxruntime  # type: ignore[import-untyped]
+    except ImportError:
+        return None
+    if not os.path.isfile(VAD_MODEL):
+        return None
+    with _vad_lock:
+        if _vad_session is None:
+            opts = onnxruntime.SessionOptions()
+            opts.inter_op_num_threads = opts.intra_op_num_threads = 1
+            _vad_session = onnxruntime.InferenceSession(VAD_MODEL, sess_options=opts,
+                                                        providers=["CPUExecutionProvider"])
+    pcm = subprocess.run(
+        ["ffmpeg", "-v", "error", "-ss", f"{start:.3f}", "-t", f"{seconds:.3f}", "-i", path,
+         "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
+        capture_output=True, check=True, timeout=600,
+    ).stdout
+    audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768
+    # The model takes 512 new samples plus the last 64 of the previous chunk.
+    state = np.zeros((2, 1, 128), dtype=np.float32)
+    context = np.zeros((1, 64), dtype=np.float32)
+    sr = np.array(16000, dtype=np.int64)
+    probs: list[float] = []
+    two_seconds = int(2 / _VAD_FRAME)
+    recent = 0  # frames of speech among the last two seconds
+    for i in range(0, len(audio) - 511, 512):
+        x = np.concatenate([context, audio[None, i:i + 512]], axis=1)
+        out, state = _vad_session.run(None, {"input": x, "state": state, "sr": sr})
+        context = x[:, -64:]
+        probs.append(float(out[0][0]))
+        recent += (probs[-1] >= 0.5) - (len(probs) > two_seconds and probs[-1 - two_seconds] >= 0.5)
+        if until_speech and recent * 2 >= two_seconds:
+            break
+    return probs
+
+
+def _speech_span(probs: list[float]) -> tuple[float, float] | None:
+    """Seconds from the start of the stretch to where speech first begins and last ends.
+
+    Speech is a frame the model scores 0.5 or more with at least half of the
+    second after it (or, for the end, before it) speech too, so a word sung
+    over the theme or a cough in the silence doesn't count.
+    """
+    speech = [p >= 0.5 for p in probs]
+    span = int(1 / _VAD_FRAME)
+    first = next((i for i in range(len(speech)) if speech[i] and sum(speech[i:i + span]) * 2 >= span), None)
+    if first is None:
+        return None
+    last = next(j for j in range(len(speech) - 1, -1, -1)
+                if speech[j] and sum(speech[max(0, j - span + 1):j + 1]) * 2 >= span)
+    return first * _VAD_FRAME, (last + 1) * _VAD_FRAME
+
+
+def _trim_ends(path: str) -> dict | None:
+    """Cut an intro/outro chapter and music or silence off the ends of a finished download.
+
+    Returns {"duration", "chapters", "head", "tail"} of the result, or None if
+    nothing was cut. Anything going wrong leaves the file as it was.
+    """
+    if not CHAPTER_CUT and MUSIC_TRIM_WINDOW <= 0:
+        return None
+    try:
+        duration, chapters = _probe(path)
+        start, end = _chapter_ends(chapters, duration)
+        if MUSIC_TRIM_WINDOW > 0:
+            window = min(MUSIC_TRIM_WINDOW, (end - start) / 2)
+            head = _speech_probs(path, start, window, until_speech=True)
+            span = _speech_span(head) if head else None
+            if span:  # no speech at all in the window: leave it, it may be a long cold open
+                start += max(0.0, span[0] - 0.3)
+            # Most episodes talk until the last few seconds: look at the last 30 first.
+            for seconds in sorted({min(30.0, window), window}):
+                tail = _speech_probs(path, end - seconds, seconds)
+                span = _speech_span(tail) if tail else None
+                if span:
+                    end = min(end, end - seconds + span[1] + 0.5)
+                    break
+        if start < 1 and duration - end < 1:
+            return None
+        if end - start < duration / 2:  # never take half an episode for an intro and outro
+            print(f"[trim] {os.path.basename(path)}: refusing to cut {start:.0f}s-{end:.0f}s of {duration:.0f}s",
+                  flush=True)
+            return None
+        kept = [{"start": max(0.0, c["start"] - start), "end": min(c["end"], end) - start, "title": c["title"]}
+                for c in chapters if c["end"] > start + 0.5 and c["start"] < end - 0.5]
+        meta = path + ".chapters.txt"
+        with open(meta, "w", encoding="utf-8") as f:
+            f.write(";FFMETADATA1\n")
+            for c in kept:
+                title = re.sub(r"([=;#\\\n])", r"\\\1", c["title"])
+                f.write(f"[CHAPTER]\nTIMEBASE=1/1000\nSTART={int(c['start'] * 1000)}\n"
+                        f"END={int(c['end'] * 1000)}\ntitle={title}\n")
+        stem, ext = os.path.splitext(path)
+        out = stem + ".trimmed" + ext
+        cmd = ["ffmpeg", "-v", "error", "-y", "-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", path,
+               "-f", "ffmetadata", "-i", meta, "-map", "0:a", "-map", "0:v?", "-map_metadata", "0",
+               "-map_chapters", "1" if kept else "-1", "-c", "copy", "-disposition:v", "attached_pic"]
+        if ext.lower() == ".m4a":
+            cmd += ["-movflags", "+faststart"]
+        try:
+            subprocess.run([*cmd, out], capture_output=True, text=True, check=True, timeout=600)
+            new_duration = _probe(out)[0]
+            os.replace(out, path)
+        finally:
+            for leftover in (meta, out):
+                if os.path.exists(leftover):
+                    os.remove(leftover)
+    except Exception as e:  # noqa: BLE001 - trimming is a nicety; publish the episode regardless
+        detail = getattr(e, "stderr", "") or ""
+        print(f"[trim] {os.path.basename(path)}: left as is ({e} {str(detail)[-300:]})", flush=True)
+        return None
+    print(f"[trim] {os.path.basename(path)}: cut {start:.1f}s from the start, {duration - end:.1f}s from the end",
+          flush=True)
+    return {"duration": new_duration, "chapters": kept, "head": start, "tail": duration - end}
+
+
 def _publish(incoming_audio: str) -> str | None:
     """Move a finished episode from its staging folder into DOWNLOAD_DIR.
 
@@ -565,7 +737,7 @@ def _publish(incoming_audio: str) -> str | None:
     if audio_ext not in AUDIO_EXTS or not os.path.exists(incoming_audio):
         return None
     workdir = os.path.dirname(incoming_audio)
-    _trim_info(os.path.join(workdir, stem + ".info.json"))
+    _trim_info(os.path.join(workdir, stem + ".info.json"), _trim_ends(incoming_audio))
     for ext in (".info.json", ".jpg", audio_ext):
         src = os.path.join(workdir, stem + ext)
         if os.path.exists(src):
