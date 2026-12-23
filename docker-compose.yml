@@ -34,6 +34,9 @@ services:
       - SUB_MAX_ITEMS=${SUB_MAX_ITEMS:-10}
       # Delete episodes archived in Pocket Casts this long (see pocketcasts.py; needs its login).
       - ARCHIVE_DELETE_DAYS=${ARCHIVE_DELETE_DAYS:-14}
+      # Regular playlist mirroring the iPhone's "New Releases" smart playlist (see pcmirror.py; off until seeded).
+      - PC_MIRROR_MINUTES=${PC_MIRROR_MINUTES:-15}
+      - PC_MIRROR_NO_AUTODOWNLOAD=${PC_MIRROR_NO_AUTODOWNLOAD:-}
       # Cut these SponsorBlock categories out of the audio; empty = off.
       - SPONSORBLOCK_REMOVE=${SPONSORBLOCK_REMOVE-sponsor,selfpromo,intro,outro}
       - KEEP_DAYS=${KEEP_DAYS:-0}

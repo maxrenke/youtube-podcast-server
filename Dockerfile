@@ -28,7 +28,7 @@ RUN pip install --no-cache-dir onnxruntime==1.32.0 \
     && python -c "import glob, zipfile; open('/opt/silero_vad.onnx', 'wb').write(zipfile.ZipFile(glob.glob('/tmp/silero/*.whl')[0]).read('silero_vad/data/silero_vad.onnx'))" \
     && rm -rf /tmp/silero
 
-COPY rss_downloader.py tasks.py auth.py notify.py pocketcasts.py artwork.jpg ./
+COPY rss_downloader.py tasks.py auth.py notify.py pocketcasts.py pcmirror.py artwork.jpg ./
 USER app
 
 ENV PORT=8080 \

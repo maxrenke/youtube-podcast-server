@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import auth
 import notify
+import pcmirror
 import pocketcasts
 import tasks
 from tasks import (
@@ -1455,6 +1456,7 @@ def main():
     elif auth.load_account() is None:
         print(f"No admin account yet: create it at {PUBLIC_BASE_URL}/setup", flush=True)
     threading.Thread(target=pocketcasts.loop, daemon=True, name="ytps-pocketcasts").start()
+    threading.Thread(target=pcmirror.loop, daemon=True, name="ytps-pcmirror").start()
     server = Server(("0.0.0.0", PORT), Handler)
     try:
         server.serve_forever()

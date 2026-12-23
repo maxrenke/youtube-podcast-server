@@ -86,6 +86,8 @@ All via env vars. Defaults shown.
 | `AUDIO_QUALITY`           | `5`                              | Only with `AUDIO_FORMAT=mp3`: LAME VBR quality, 0 (largest) to 9. 5 is about 0.55 MB per minute. |
 | `SUB_MAX_ITEMS`           | `10`                             | Entries from the top of a channel looked at per poll. 0 = all. Playlists default to all. |
 | `ARCHIVE_DELETE_DAYS`     | `14`                             | Delete episodes archived in Pocket Casts this many days (needs `python pocketcasts.py login`). |
+| `PC_MIRROR_MINUTES`       | `15`                             | How often the "New Releases (PC)" playlist is updated (see [below](#new-releases-on-the-desktop-app)). |
+| `PC_MIRROR_NO_AUTODOWNLOAD` | _(empty)_                      | Pocket Casts podcast uuids whose Auto Download is off on the phone, comma-separated. |
 | `ARCHIVE_CHECK_HOURS`     | `6`                              | How often Pocket Casts is asked what is archived.                                    |
 | `SPONSORBLOCK_REMOVE`     | `sponsor,selfpromo,intro,outro`  | SponsorBlock categories cut out of the audio (see [Cutting ads, intros and outros](#cutting-ads-intros-and-outros)). Empty = off. |
 | `CHAPTER_CUT`             | intro/outro titles (see `tasks.py`) | Regex: a first or last chapter whose title matches is cut. Empty = off. |
@@ -460,6 +462,31 @@ sudo rm "Title [id].mp3" "Title [id].jpg" "Title [id].info.json"
 Files inside a subfolder are ignored by the feed, so `mkdir _hold && mv ...`
 also works. If the video came from a subscription, its id stays in
 `STATE_DIR/archive.txt` and it will not be downloaded again.
+
+## New Releases on the desktop app
+
+The Pocket Casts desktop and web apps cannot open smart playlists, so the
+phone's "New Releases" is greyed out there. `pcmirror.py` keeps a regular
+playlist, "New Releases (PC)", holding what the phone's list shows.
+
+That list is built from what the phone has downloaded, which the phone never
+tells Pocket Casts. So the server starts from a snapshot of the phone's
+downloads and follows the phone's Auto Download rule from there: when a podcast
+gets a new episode, its newest 2 are downloaded, stopping at a played or
+archived one; a download goes once its episode is archived or finished. The
+smart playlist's own rules (played status, starred, podcasts, age, length,
+order) are read from the account each run. Episodes downloaded or deleted by
+hand on the phone are not seen, and the phone refreshes on its own schedule, so
+the lists can drift; seed again to line them up:
+
+```bash
+docker exec youtube-podcast-server python pcmirror.py seed EPISODE_UUID...   # the phone's downloads now
+docker exec youtube-podcast-server python pcmirror.py run                    # update now
+docker exec youtube-podcast-server python pcmirror.py off                    # stop updating
+```
+
+It is off until seeded, uses the `pocketcasts.py login`, and runs every
+`PC_MIRROR_MINUTES`; state is in `STATE_DIR/pc_mirror.json`.
 
 ## How the polling works
 

@@ -1337,3 +1337,106 @@ def test_published_info_has_the_trimmed_duration_and_chapters(monkeypatch):
         info = json.load(f)
     assert (info["duration"], info["chapters"], info["trimmed"]) == (530, [{"start_time": 0, "title": "Talk"}],
                                                                     [62.3, 7.3])
+
+
+# --- New Releases (PC) mirror ---------------------------------------------------
+
+import pcmirror
+
+_H = 3600
+
+
+def _ep(uid, hours_ago, podcast="podA", now=1_800_000_000, **kw):
+    published = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - hours_ago * _H))
+    return {"uuid": uid, "podcast": podcast, "title": "T " + uid, "url": f"https://x/{uid}.mp3",
+            "published": published, "duration": 600, "file_type": "audio/mp3", **kw}
+
+
+def test_auto_download_takes_the_newest_two_until_played_archived_or_far_apart():
+    eps = [_ep("e1", 1), _ep("e2", 2), _ep("e3", 3)]
+    assert [e["uuid"] for e in pcmirror.auto_download(eps, {})] == ["e1", "e2"]
+    # stops at the first archived or finished episode, like the phone
+    assert [e["uuid"] for e in pcmirror.auto_download(eps, {"e2": {"isDeleted": True}})] == ["e1"]
+    assert pcmirror.auto_download(eps, {"e1": {"playingStatus": 3}}) == []
+    # an in-progress one is still downloaded
+    assert len(pcmirror.auto_download(eps, {"e1": {"playingStatus": 2}})) == 2
+    # the second is 12+ hours older than the newest: not downloaded
+    assert [e["uuid"] for e in pcmirror.auto_download([_ep("e1", 1), _ep("e2", 14)], {})] == ["e1"]
+
+
+def test_smart_rules_are_applied_except_download_status():
+    now = 1_800_000_000
+    rule = {"unplayed": True, "partiallyPlayed": True, "finished": False, "allPodcasts": True}
+    ep = _ep("e1", 1)
+    assert pcmirror.matches(rule, ep, {}, now)
+    assert pcmirror.matches(rule, ep, {"playingStatus": 2}, now)
+    assert not pcmirror.matches(rule, ep, {"playingStatus": 3}, now)
+    assert not pcmirror.matches({**rule, "starred": True}, ep, {}, now)
+    assert not pcmirror.matches({**rule, "filterHours": 1}, _ep("old", 2), {}, now)
+    assert not pcmirror.matches({**rule, "audioVideo": 2}, ep, {}, now)
+    assert not pcmirror.matches({**rule, "allPodcasts": False, "podcastUuids": "podB"}, ep, {}, now)
+    assert not pcmirror.matches({**rule, "filterDuration": True, "longerThan": 20, "shorterThan": 60}, ep, {}, now)
+
+
+def test_playlist_record_lists_the_episodes_in_order():
+    rec = pcmirror._playlist_record("pl-1", [_ep("e2", 1), _ep("e1", 2)], 123)
+    assert rec.index(b"e2") < rec.index(b"e1")
+    assert pcmirror.TITLE.encode() in rec and b"pl-1" in rec
+    assert pcmirror._varint(300) == b"\xac\x02"
+
+
+def test_mirror_follows_new_downloads_archives_and_skips_unchanged_writes(monkeypatch):
+    now = 1_800_000_000
+    world = {
+        "podcasts": {"podA": [_ep("a1", 30), _ep("a2", 40), _ep("a3", 50)], "podB": [_ep("b1", 5, "podB")]},
+        "states": {"podA": {}, "podB": {}},
+    }
+
+    def last(pu):
+        return max(e["published"] for e in world["podcasts"][pu])
+
+    def call(url, body=None, token=""):
+        if url.endswith("/user/login"):
+            return {"token": "tok"}
+        if url.endswith("/user/podcast/list"):
+            return {"podcasts": [{"uuid": pu, "lastEpisodePublished": last(pu)} for pu in world["podcasts"]]}
+        if url.endswith("/user/playlist/list"):
+            return {"playlists": [{"title": "New Releases", "manual": False, "unplayed": True,
+                                   "partiallyPlayed": True, "finished": False, "sortType": 0},
+                                  {"title": "New Releases", "manual": True}]}
+        if "/podcast/full/" in url:
+            return {"podcast": {"episodes": world["podcasts"][url.rsplit("/", 1)[1]]}}
+        if url.endswith("/user/podcast/episodes"):
+            return {"episodes": [{"uuid": u, **s} for u, s in world["states"][body["uuid"]].items()]}
+        raise AssertionError(url)
+
+    writes = []
+    monkeypatch.setattr(pocketcasts, "_call", call)
+    monkeypatch.setattr(pcmirror, "_write_playlist", lambda tok, pl, eps, t: writes.append([e["uuid"] for e in eps]))
+    assert pcmirror.run(now) == {"enabled": False}  # off until seeded
+    pocketcasts._save(pocketcasts.ACCOUNT_FILE, {"email": "me@example.com", "password": "pw"})
+    try:
+        with pytest.raises(RuntimeError, match="not episodes of a followed podcast"):
+            pcmirror.seed(["nope"], now)
+        r = pcmirror.seed(["a2", "b1"], now)  # what the phone has downloaded
+        assert (r["episodes"], r["added"], writes) == (2, [], [["b1", "a2"]])
+        assert pcmirror.run(now)["changed"] is False and len(writes) == 1
+
+        # podA gets two new episodes: the phone downloads the newest two
+        world["podcasts"]["podA"] += [_ep("a4", 2), _ep("a5", 1)]
+        r = pcmirror.run(now)
+        assert r["added"] == ["T a5", "T a4"] and writes[-1] == ["a5", "a4", "b1", "a2"]
+
+        # archived on the phone, or finished: gone from the list
+        world["states"]["podA"] = {"a5": {"isDeleted": True}}
+        world["states"]["podB"] = {"b1": {"playingStatus": 3}}
+        assert pcmirror.run(now)["episodes"] == 2 and writes[-1] == ["a4", "a2"]
+
+        # a podcast whose Auto Download is off on the phone adds nothing
+        monkeypatch.setattr(pcmirror, "NO_AUTODOWNLOAD", {"podB"})
+        world["podcasts"]["podB"].append(_ep("b2", 0.5, "podB"))
+        assert pcmirror.run(now)["added"] == []
+    finally:
+        for path in (pocketcasts.ACCOUNT_FILE, pcmirror.STATE_FILE):
+            if os.path.exists(path):
+                os.remove(path)
