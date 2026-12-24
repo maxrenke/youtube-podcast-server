@@ -115,6 +115,7 @@ VIDEO_QUEUE: "Queue[dict]" = Queue()
 SUB_QUEUE: "Queue[dict]" = Queue()
 TASKS: dict[str, dict] = {}
 TASKS_LOCK = threading.Lock()
+_SAVE_LOCK = threading.Lock()
 # What yt-dlp printed for each task, newest LOG_LINES lines. Kept apart from the
 # task itself so the task list stays small; the admin page fetches it on demand.
 TASK_LOGS: dict[str, deque] = {}
@@ -212,7 +213,9 @@ def _ensure_dirs() -> None:
 
 
 def _write_json(path: str, data) -> None:
-    tmp = path + ".tmp"
+    # One temp file per thread: with a shared name, one save can move the file away
+    # while another is still writing it.
+    tmp = f"{path}.{threading.get_ident()}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
     os.replace(tmp, path)
@@ -232,12 +235,14 @@ def _queue_for(task: dict) -> "Queue[dict]":
 
 def _save_tasks() -> None:
     """Persist tasks that still have work to do, so a restart does not drop them."""
-    with TASKS_LOCK:
-        pending = [dict(t) for t in TASKS.values() if t["status"] in _PENDING]
-    try:
-        _write_json(TASKS_FILE, pending)
-    except OSError as e:
-        print(f"[tasks] failed to save {TASKS_FILE}: {e}", flush=True)
+    # Held from snapshot to write, so an older snapshot never replaces a newer one.
+    with _SAVE_LOCK:
+        with TASKS_LOCK:
+            pending = [dict(t) for t in TASKS.values() if t["status"] in _PENDING]
+        try:
+            _write_json(TASKS_FILE, pending)
+        except OSError as e:
+            print(f"[tasks] failed to save {TASKS_FILE}: {e}", flush=True)
 
 
 def _load_tasks() -> None:

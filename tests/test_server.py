@@ -1442,3 +1442,24 @@ def test_mirror_follows_new_downloads_archives_and_skips_unchanged_writes(monkey
         for path in (pocketcasts.ACCOUNT_FILE, pcmirror.STATE_FILE):
             if os.path.exists(path):
                 os.remove(path)
+
+
+def test_concurrent_task_saves_do_not_fail(capsys):
+    """Several worker threads save the task list at once; none may lose its temp file."""
+    start = threading.Barrier(8)
+
+    def save_many():
+        start.wait()
+        for _ in range(100):
+            tasks._save_tasks()
+
+    threads = [threading.Thread(target=save_many) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert "failed to save" not in capsys.readouterr().out
+    with open(tasks.TASKS_FILE, encoding="utf-8") as f:
+        assert isinstance(json.load(f), list)
+    assert not [n for n in os.listdir(tasks.STATE_DIR) if n.endswith(".tmp")]
