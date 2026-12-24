@@ -208,17 +208,19 @@ def run(now: float | None = None) -> dict:
                 downloaded[e["uuid"]] = _keep(e, pu)
                 added.append(e.get("title") or e["uuid"])
     # The phone drops a download once the episode is archived or finished.
+    removed = []
     for u, e in list(downloaded.items()):
         s = acct.states(e["podcast"]).get(u, {})
         if s.get("isDeleted") or s.get("playingStatus") == FINISHED:
             del downloaded[u]
+            removed.append(f'{e.get("title") or u} ({"archived" if s.get("isDeleted") else "finished"})')
     shown = _order(rule, [e for u, e in downloaded.items() if matches(rule, e, acct.states(e["podcast"]).get(u, {}), now)])
     order = [e["uuid"] for e in shown]
     changed = order != state.get("written")
     if changed:
         _write_playlist(acct.token, state["playlist"], shown, now)
     pc._save(STATE_FILE, {**state, "downloaded": downloaded, "seen": seen, "written": order})
-    return {"enabled": True, "episodes": len(order), "added": added, "changed": changed}
+    return {"enabled": True, "episodes": len(order), "added": added, "removed": removed, "changed": changed}
 
 
 def seed(episode_uuids: list[str], now: float | None = None) -> dict:
@@ -250,8 +252,12 @@ def loop() -> None:
     while True:
         try:
             result = run()
-            if result["enabled"] and (result["changed"] or result["added"]):
+            if result["enabled"] and (result["changed"] or result["added"] or result["removed"]):
                 print(f"[pcmirror] {_summary(result)}", flush=True)
+                for title in result["added"]:
+                    print(f"[pcmirror]   + {title}", flush=True)
+                for title in result["removed"]:
+                    print(f"[pcmirror]   - {title}", flush=True)
             failing = False
         except Exception as e:  # noqa: BLE001 - a failed run must not end the loop
             print(f"[pcmirror] failed: {e}", flush=True)
@@ -264,7 +270,8 @@ def loop() -> None:
 def _summary(result: dict) -> str:
     if not result["enabled"]:
         return "off (python pcmirror.py seed EPISODE_UUID...)"
-    return (f'"{TITLE}": {result["episodes"]} episodes, {len(result["added"])} new downloads'
+    return (f'"{TITLE}": {result["episodes"]} episodes, {len(result["added"])} new downloads, '
+            f'{len(result["removed"])} removed'
             + ("" if result["changed"] else ", unchanged"))
 
 

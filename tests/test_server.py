@@ -1430,7 +1430,9 @@ def test_mirror_follows_new_downloads_archives_and_skips_unchanged_writes(monkey
         # archived on the phone, or finished: gone from the list
         world["states"]["podA"] = {"a5": {"isDeleted": True}}
         world["states"]["podB"] = {"b1": {"playingStatus": 3}}
-        assert pcmirror.run(now)["episodes"] == 2 and writes[-1] == ["a4", "a2"]
+        r = pcmirror.run(now)
+        assert r["episodes"] == 2 and writes[-1] == ["a4", "a2"]
+        assert sorted(r["removed"]) == ["T a5 (archived)", "T b1 (finished)"]
 
         # a podcast whose Auto Download is off on the phone adds nothing
         monkeypatch.setattr(pcmirror, "NO_AUTODOWNLOAD", {"podB"})
